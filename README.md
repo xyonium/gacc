@@ -138,6 +138,29 @@ GACC_PX_USER=alice GACC_PX_PASS=secret \
 用环境变量（`GACC_PX_PASS=... ./bin/assign-proxies.sh`）或者事后清 history。
 `--check` 内部用 `ALL_PROXY` 环境变量传代理，密码不会出现在 curl 的命令行参数里。
 
+### 升级 Firefox（便携版，不归 apt/snap 管）
+
+```bash
+./bin/update-firefox.sh --check        # 看当前 vs 最新
+./bin/update-firefox.sh --dry-run      # 下载+校验+解压+验版本，不替换
+./bin/update-firefox.sh                # 真正替换（旧目录留作 firefox.prev）
+./bin/update-firefox.sh --rollback     # 回滚
+./bin/update-firefox.sh --proxy socks5h://127.0.0.1:21001   # 下载慢时走代理
+```
+
+用的是 Mozilla 官方便携 tarball，**apt / snap 都管不到**（Ubuntu 22.04 的
+`apt install firefox` 只是 snap 转换包）。升级只替换 `firefox/` 目录，
+`profiles/` 与登录态完全不受影响。
+
+脚本会：从 `product-details.mozilla.org` 取最新版本号 → 下载对应 tarball →
+按 Mozilla 发布的 `SHA256SUMS` 校验 → 解压并核对 `application.ini` 版本 → 原子替换。
+
+升级前必须关掉所有浏览器实例（多个账户共用同一份二进制）。
+
+**为什么默认关掉自动更新**：`user.js` 里 `app.update.auto/enabled=false`。
+因为所有账户共用一份 `firefox/`，任何一个 profile 触发自更新都会在别的实例运行时
+替换二进制；而且升级会改变 UA，属于"该由你决定何时变"的事情。
+
 ### 权限模型（哪些要 sudo）
 
 | 步骤 | 要不要 root | 说明 |

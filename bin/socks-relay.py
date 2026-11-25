@@ -111,10 +111,16 @@ async def handle(client_reader, client_writer, up_host, up_port, user, pwd):
 
         client_writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await client_writer.drain()
-        await asyncio.gather(
-            pipe(client_reader, up_writer),
-            pipe(up_reader, client_writer),
-        )
+        # 两个方向各起一个 task：任一方向结束后给另一方向最多 5 秒把剩余数据送完，
+        # 再取消，避免 "Task was destroyed but it is pending" 的噪音
+        t1 = asyncio.create_task(pipe(client_reader, up_writer))
+        t2 = asyncio.create_task(pipe(up_reader, client_writer))
+        await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        pending = {t for t in (t1, t2) if not t.done()}
+        if pending:
+            await asyncio.wait(pending, timeout=5)
+            for t in pending:
+                t.cancel()
         for w in (up_writer, client_writer):
             try:
                 w.close()
