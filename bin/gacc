@@ -513,6 +513,95 @@ cmd_doctor() {  # $1=account
   if [[ -f "$prof/cookies.sqlite" ]]; then echo "有 cookies.sqlite（$(du -h "$prof/cookies.sqlite" | cut -f1)）"; else echo "全新 profile"; fi
 }
 
+# WSLg 长时间运行后会丢 surface：X 里窗口 Map State 仍是 IsViewable，
+# 但 Windows 侧看不见；此时 Firefox 没死、profile 锁也没释放，再启动只会
+# 提示"已经在运行"。这三个命令就是给这种状态准备的自救工具。
+cmd_windows() {  # $1=account
+  local n="$1" cls id tree
+  cls="gacc-$((10#$n))"
+  command -v xwininfo >/dev/null 2>&1 || die "需要 xwininfo（sudo apt install x11-utils）"
+  tree="$(xwininfo -root -tree 2>/dev/null || true)"
+  local ids
+  ids="$(printf '%s\n' "$tree" | grep -F "\"$cls\"" | awk '{print $1}')"
+  if [[ -z "$ids" ]]; then
+    echo "账户 $n 没有 X 窗口（Firefox 没在跑）"
+    echo "  启动：$ROOT/bin/gacc $n"
+    return 0
+  fi
+  for id in $ids; do
+    echo "$id  $(printf '%s\n' "$tree" | grep -F " $id " | head -1 | sed 's/^ *//')"
+    xwininfo -id "$id" 2>/dev/null | grep -E 'Map State|Width:|Height:' | sed 's/^ */    /'
+  done
+  echo
+  echo "若 Map State=IsViewable 但 Windows 上看不见：WSLg 丢了 surface，不是 Firefox 卡死。"
+  echo "  免重启：$ROOT/bin/gacc $n --raise（xdotool 已装）"
+  echo "  重启  ：$ROOT/bin/gacc $n --restart"
+}
+
+cmd_raise() {  # $1=account
+  local n="$1" cls id best="" bestarea=0 w h area
+  cls="gacc-$((10#$n))"
+  command -v xdotool >/dev/null 2>&1 || die "需要 xdotool：sudo apt install xdotool"
+  # Firefox 每个 profile 有一堆 1x1 / 10x10 的辅助窗口，按 class 搜到的第一个
+  # 往往就是它们——照着 unmap/map 只会映射出一个"点"。这里只挑可见窗口里面积最大的那个。
+  local ids
+  ids="$(xdotool search --onlyvisible --class "$cls" 2>/dev/null || true)"
+  [[ -n "$ids" ]] || ids="$(xdotool search --class "$cls" 2>/dev/null || true)"
+  for id in $ids; do
+    w="$(xdotool getwindowgeometry --shell "$id" 2>/dev/null | awk -F= '/^WIDTH=/{print $2; exit}')"
+    h="$(xdotool getwindowgeometry --shell "$id" 2>/dev/null | awk -F= '/^HEIGHT=/{print $2; exit}')"
+    [[ -n "${w:-}" && -n "${h:-}" ]] || continue
+    area=$(( w * h ))
+    if (( area > bestarea )); then bestarea=$area; best="$id"; fi
+  done
+  [[ -n "$best" ]] || die "账户 $n 没有窗口可恢复"
+  if (( bestarea < 40000 )); then
+    die "只找到 ${bestarea}px² 的辅助窗口，主窗口已经没了：$ROOT/bin/gacc $n --restart"
+  fi
+  w="$(xdotool getwindowgeometry --shell "$best" | awk -F= '/^WIDTH=/{print $2}')"
+  h="$(xdotool getwindowgeometry --shell "$best" | awk -F= '/^HEIGHT=/{print $2}')"
+  echo "主窗口 $best (${w}x${h})，先尝试激活…"
+  xdotool windowactivate --sync "$best" 2>/dev/null || true
+  xdotool windowraise "$best" 2>/dev/null || true
+  sleep 0.4
+  # 激活不够（WSLg 丢了 surface）时再走一次 unmap/map，并把原尺寸还回去
+  echo "重新映射以重建 surface…"
+  xdotool windowunmap "$best" 2>/dev/null || true
+  sleep 0.4
+  xdotool windowmap "$best" 2>/dev/null || true
+  sleep 0.3
+  xdotool windowsize "$best" "$w" "$h" 2>/dev/null || true
+  xdotool windowactivate --sync "$best" 2>/dev/null || true
+  xdotool windowraise "$best" 2>/dev/null || true
+  echo "✔ 已恢复账户 $n 的窗口（$best, ${w}x${h}）"
+  echo "  仍看不见就重启：$ROOT/bin/gacc $n --restart"
+}
+
+cmd_restart() {  # $1=account
+  local n="$1" prof pids
+  prof="$(prof_of "$n")"
+  kill_relay "$n"
+  pids="$(pids_of_profile "$prof")"
+  if [[ -n "$pids" ]]; then
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    local _
+    for _ in $(seq 1 20); do
+      sleep 0.25
+      [[ -z "$(pids_of_profile "$prof")" ]] && break
+    done
+    pids="$(pids_of_profile "$prof")"
+    if [[ -n "$pids" ]]; then
+      # shellcheck disable=SC2086
+      kill -9 $pids 2>/dev/null || true
+      sleep 0.5
+    fi
+  fi
+  rm -f "$prof/.parentlock" "$prof/lock" 2>/dev/null || true
+  echo "✔ 已清理账户 $n 的进程与 profile 锁，重新启动"
+  exec "$0" "$n"
+}
+
 # ---------------- main ----------------
 [[ $# -ge 1 ]] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
@@ -539,6 +628,9 @@ while [[ $# -gt 0 ]]; do
     --proxy=*) write_proxy "$ACC" "${1#*=}"; shift ;;
     --direct) write_proxy "$ACC" direct; shift ;;
     --doctor) DOCTOR=1; shift ;;
+    --windows) cmd_windows "$ACC"; exit 0 ;;
+    --raise) cmd_raise "$ACC"; exit 0 ;;
+    --restart) cmd_restart "$ACC"; exit 0 ;;
     --sync-tz) SYNC_TZ=1; shift ;;
     --purge-legacy-prefs) PURGE=1; shift ;;
     --render) RENDER_ONLY=1; shift ;;
@@ -554,6 +646,7 @@ while [[ $# -gt 0 ]]; do
         # shellcheck disable=SC2086
         kill $pids 2>/dev/null || true
         echo "已停止账户 $ACC (pid: $(echo $pids | tr '\n' ' '))"
+        rm -f "$(prof_of "$ACC")/.parentlock" 2>/dev/null || true
       else
         echo "账户 $ACC 没在跑（中继已清理）"
       fi
