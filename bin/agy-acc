@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  agy-acc —— 用 gacc/agsw 的某个槽位运行官方 Antigravity CLI（agy）
+#
+#  一个槽位 = 一套独立 HOME（登录态）+ 一条独立出口（gacc 的 relay 端口）。
+#  agy 只从 $HOME/.gemini 读配置和登录态、只从环境变量读代理，因此
+#  「换槽位」就等于「换账号 + 换出口」，不需要 agy 自己支持多账号
+#  （官方 issue #155 / #381 仍开着，钥匙串整机只有一条记录）。
+#
+#  用法：
+#    ./bin/agy-acc list                列出槽位、登录态、出口端口、agy 位置
+#    ./bin/agy-acc 4 --version         在槽位 4 里跑 agy
+#    ./bin/agy-acc 4 -p "hi" --output-format json
+#    ./bin/agy-acc 4 --check           只打印将要使用的环境，不启动 agy
+#    ./bin/agy-acc 4 --env             输出 HOME / 代理等变量（给 DSH 插件抄）
+#    ./bin/agy-acc 4 --shell           进一个该槽位环境的交互 shell
+#    ./bin/agy-acc 4 login             一次性登录 agy（弹窗指向 gacc 4 号）
+#
+#  槽位名直接用账户号最省事：slot 4 ↔ gacc 4 号 profile ↔ runtime/acc04/relay.port。
+#  非数字槽位用 --gacc N 指定出口账户。
+# =============================================================================
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AGSW_HOME="${AGSW_HOME:-$HOME/.local/share/agsw}"
+SLOTS="$AGSW_HOME/slots"
+RUNTIME="${GACC_RUNTIME:-$ROOT/runtime}"
+# agy 是 Go 程序，net/http 的 ProxyFromEnvironment 只认 socks5，不认 socks5h
+SCHEME="${GACC_PROXY_SCHEME:-socks5}"
+GACC_ACC=""
+MODE=run
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n\033[32m==>\033[0m %s\n' "$*"; }
+die()  { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
+warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
+
+slot_dir() { printf '%s/%s' "$SLOTS" "$1"; }
+
+# 账户号 -> runtime/accNN（两位补零）。gacc 的 relay.port 由 relay 进程写。
+acc_dir() {
+  local n="$1"
+  printf '%s/acc%02d' "$RUNTIME" "$n"
+}
+
+relay_port() {  # $1=槽位名  $2=账户号（可空）
+  local n="${2:-}"
+  local dir pf=""
+  if [[ -n "$n" ]]; then
+    dir="$(acc_dir "$n")"
+    [[ -f "$dir/relay.port" ]] && pf="$dir/relay.port"
+  fi
+  # 槽位自带一份（老布局 / 手工探测副本）
+  if [[ -z "$pf" && -f "$(slot_dir "$1")/relay.port" ]]; then
+    pf="$(slot_dir "$1")/relay.port"
+  fi
+  [[ -n "$pf" ]] && tr -d '[:space:]' < "$pf"
+}
+
+# 登录态：agy CLI 只认自己的 antigravity-cli 凭据，不认 GUI 的 oauth_creds.json
+# （实测 1.5.25：槽位里有 oauth_creds.json 时 agy usage 仍报 "Please sign in"）
+login_state() {  # $1=槽位目录
+  local h="$1/home"
+  [[ -f "$h/.gemini/antigravity-cli/antigravity-oauth-token" ]] && { printf 'CLI 已登录'; return; }
+  if [[ -f "$h/.gemini/oauth_creds.json" || -f "$h/.gemini/jetski-standalone-oauth-token" ]]; then
+    printf '仅 GUI 登录'; return
+  fi
+  printf '未登录'
+}
+
+find_agy() {
+  if [[ -n "${AGY_BIN:-}" ]]; then printf '%s\n' "$AGY_BIN"; return; fi
+  command -v agy 2>/dev/null && return
+  local c
+  for c in "$HOME/.local/bin/agy" "/usr/local/bin/agy" "/usr/bin/agy"; do
+    [[ -x "$c" ]] && { printf '%s\n' "$c"; return; }
+  done
+  return 1
+}
+
+cmd_list() {
+  local agy; agy="$(find_agy || true)"
+  say "agy      : ${agy:-（未安装，curl -fsSL https://antigravity.google/cli/install.sh | bash）}"
+  say "槽位根   : $SLOTS"
+  say "runtime  : $RUNTIME"
+  [[ -d "$SLOTS" ]] || { say "还没有槽位。新建：$ROOT/bin/agsw login <账户号>"; return 0; }
+  printf '\n%-8s %-16s %-10s %-8s %s\n' 槽位 登录态 出口端口 代理 配置目录
+  local d name acc port
+  for d in "$SLOTS"/*/; do
+    [[ -d "$d" ]] || continue
+    name="$(basename "$d")"
+    acc="${GACC_ACC:-$name}"
+    [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+    port="$(relay_port "$name" "$acc")"
+    printf '%-8s %-16s %-10s %-8s %s\n' \
+      "$name" "$(login_state "$d")" "${port:-—}" \
+      "$([[ -n "$port" ]] && echo "socks5h" || echo 无)" "$d"
+  done
+}
+
+cmd_check() {  # $1=槽位名
+  local name="$1" d acc port h
+  d="$(slot_dir "$name")"
+  [[ -d "$d" ]] || die "槽位 $name 不存在：$d"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  h="$d/home"
+
+  say "槽位       : $name"
+  say "配置目录   : $d"
+  say "HOME       : $h"
+  say "登录态     : $(login_state "$d")"
+  say "出口账户   : ${acc:-（未映射，用 --gacc N 指定）}"
+  say "relay 端口 : ${port:-（没找到 relay.port，relay 没起？）}"
+  say "agy        : $(find_agy || echo '未安装')"
+  [[ -f "$h/.gemini/config/mcp_config.json" ]] \
+    && say "MCP 配置   : $h/.gemini/config/mcp_config.json" \
+    || say "MCP 配置   : 无（可放工作区 .agents/mcp_config.json）"
+  if [[ -z "$port" ]]; then
+    warn "没有出口端口，agy 会走本机直连——账号与会话 IP 就对不上了"
+  fi
+  case "$(login_state "$d")" in
+    未登录) warn "该槽位没有任何登录态；agy 需要单独登录：$0 login $name" ;;
+    仅\ GUI*) warn "只有 GUI 登录态，agy CLI 不认；补一次：$0 login $name" ;;
+  esac
+}
+
+# 输出可直接被 DSH 插件（或 systemd/docker）消费的环境变量
+cmd_env() {  # $1=槽位名
+  local name="$1" d acc port
+  d="$(slot_dir "$name")"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  printf 'HOME=%s\n' "$d/home"
+  printf 'XDG_CONFIG_HOME=%s/.config\n' "$d/home"
+  printf 'XDG_CACHE_HOME=%s\n' "$d/cache"
+  printf 'GSETTINGS_BACKEND=memory\n'
+  if [[ -n "$port" ]]; then
+    printf 'ALL_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
+    printf 'HTTPS_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
+    printf 'HTTP_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
+  fi
+  printf 'NO_PROXY=127.0.0.1,localhost\n'
+}
+
+# 一次性登录：把登录弹窗指到该槽位的 gacc 浏览器，再跑交互式 agy
+cmd_login() {  # $1=槽位名
+  local name="$1" d acc port setter
+  d="$(slot_dir "$name")"
+  [[ -d "$d" ]] || die "槽位 $name 不存在：$d"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  setter="$ROOT/bin/install-shortcuts.sh"
+  if [[ -n "$acc" && -x "$setter" ]]; then
+    "$setter" --accounts "$acc" --as-default "$acc" >/dev/null 2>&1 \
+      && say "✔ 登录弹窗已指向 gacc 账户 $acc" \
+      || warn "默认浏览器切换失败，登录弹窗可能落到别的浏览器"
+  fi
+  step "在槽位 $name 里登录 agy（完成 Google 授权后 Ctrl-C 退出即可）"
+  say "  凭据会落在 $d/home/.gemini/antigravity-cli/"
+  exec env \
+    HOME="$d/home" \
+    XDG_CONFIG_HOME="$d/home/.config" \
+    XDG_CACHE_HOME="$d/cache" \
+    GSETTINGS_BACKEND=memory \
+    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
+    NO_PROXY=127.0.0.1,localhost \
+    "$(find_agy)" 
+}
+
+cmd_shell() {  # $1=槽位名
+  local name="$1" d acc port
+  d="$(slot_dir "$name")"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  step "进入槽位 $name 的 shell（exit 退出）"
+  say "HOME=$d/home  代理=${port:+$SCHEME://127.0.0.1:$port}"
+  exec env \
+    HOME="$d/home" \
+    XDG_CONFIG_HOME="$d/home/.config" \
+    XDG_CACHE_HOME="$d/cache" \
+    GSETTINGS_BACKEND=memory \
+    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
+    NO_PROXY=127.0.0.1,localhost \
+    "${SHELL:-/bin/bash}"
+}
+
+cmd_run() {  # $1=槽位名  其余=agy 参数
+  local name="$1"; shift
+  local d acc port bin
+  d="$(slot_dir "$name")"
+  [[ -d "$d" ]] || die "槽位 $name 不存在：$d（先：$ROOT/bin/agsw login $name）"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  bin="$(find_agy || true)"
+  [[ -n "$bin" ]] || die "找不到 agy。装：curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+  if [[ "$(login_state "$d")" == 未登录* ]]; then
+    warn "槽位 $name 没有登录态；agy 会要求登录（$ROOT/bin/agsw login $name）"
+  fi
+  [[ -n "$port" ]] || warn "没有 relay.port，走直连出口"
+
+  exec env \
+    HOME="$d/home" \
+    XDG_CONFIG_HOME="$d/home/.config" \
+    XDG_CACHE_HOME="$d/cache" \
+    GSETTINGS_BACKEND=memory \
+    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
+    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
+    NO_PROXY=127.0.0.1,localhost \
+    "$bin" "$@"
+}
+
+# ------------------------------------------------------------------ 参数
+[[ $# -ge 1 ]] || { sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+
+if [[ "$1" == list ]]; then cmd_list; exit 0; fi
+
+SLOT=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --gacc)  GACC_ACC="${2:?--gacc 后面要跟账户号}"; shift 2 ;;
+    --check) MODE=check; shift ;;
+    --env)   MODE=penv;  shift ;;
+    --shell) MODE=shell; shift ;;
+    --login) MODE=login; shift ;;
+    --)      shift; ARGS+=("$@"); break ;;
+    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) if [[ -z "$SLOT" ]]; then SLOT="$1"; else ARGS+=("$1"); fi; shift ;;
+  esac
+done
+
+[[ -n "$SLOT" ]] || die "缺少槽位名。用法：$0 <槽位> [agy 参数...]（$0 list 看槽位）"
+
+case "$MODE" in
+  check) cmd_check "$SLOT" ;;
+  penv)  cmd_env "$SLOT" ;;
+  shell) cmd_shell "$SLOT" ;;
+  login) cmd_login "$SLOT" ;;
+  run)   cmd_run "$SLOT" "${ARGS[@]+"${ARGS[@]}"}" ;;
+esac

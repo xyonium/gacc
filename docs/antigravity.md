@@ -181,3 +181,31 @@ AGSW_HOME=/tmp/agsw-test ./bin/agsw stop t1
 一次性登录不值得。真需要时用 `dbus-run-session -- <程序>` 给单个进程兜住即可——
 注意它和 Electron 的单实例锁会打架：**必须先退出旧实例**，否则新进程只是把参数转给旧的然后退出，
 看起来就像"什么都没弹出来"。
+
+## 把槽位交给 agy CLI / DSH 子代理（`bin/agy-acc`）
+
+`agsw` 管的是 **Antigravity 图形界面**的槽位；`agy`（官方 CLI）是另一个进程，它只读
+`$HOME/.gemini` 和环境变量，所以只要**换 HOME + 换代理**就能让它在同一个槽位里跑。
+
+```bash
+./bin/agy-acc list                 # 槽位 / 登录态 / 出口端口
+./bin/agy-acc 4 login              # 一次性登录（弹窗指向 gacc 4 号）
+./bin/agy-acc 4 usage              # 查额度
+./bin/agy-acc 4 -p "hi" --output-format json
+./bin/agy-acc 4 --check            # 只看环境，不启动
+./bin/agy-acc 4 --env              # 输出 HOME/代理，供 DSH 插件抄
+```
+
+槽位号即账户号：`slot N ↔ runtime/accNN/relay.port`，非数字槽位用 `--gacc N`。
+
+**两条实测结论（agy 1.5.25 / 2026-12-05）：**
+
+1. **agy 不认图形界面的登录态。** 槽位里有 `oauth_creds.json`、`jetski-standalone-oauth-token`
+   时，`agy usage` 依然报 `Please sign in`；它要自己的 `~/.gemini/antigravity-cli/` 凭据。
+   所以每个槽位要单独跑一次 `agy-acc <槽位> login`。
+2. **代理变量用 `socks5`。** agy 是 Go 程序，`ProxyFromEnvironment` 不认 `socks5h`；
+   gacc 的 relay 两种都支持，出口 IP 一致（实测 21004 → 同一地址）。
+
+给 DeepSeek Harness 当子代理时，把 `--env` 的输出塞进插件的账号配置即可；
+MCP 走 agy 自己的 `$HOME/.gemini/config/mcp_config.json`（或工作区 `.agents/mcp_config.json`），
+不需要插件转发。
