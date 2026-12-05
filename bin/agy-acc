@@ -15,6 +15,7 @@
 #    ./bin/agy-acc 4 --env             输出 HOME / 代理等变量（给 DSH 插件抄）
 #    ./bin/agy-acc 4 --shell           进一个该槽位环境的交互 shell
 #    ./bin/agy-acc 4 login             一次性登录 agy（弹窗指向 gacc 4 号）
+#    AGY_SLOT=4 ./bin/agy-acc --version  不给槽位时用环境变量（供 DSH 插件 command+env 调用）
 #
 #  槽位名直接用账户号最省事：slot 4 ↔ gacc 4 号 profile ↔ runtime/acc04/relay.port。
 #  非数字槽位用 --gacc N 指定出口账户。
@@ -226,7 +227,7 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
 
 if [[ "$1" == list ]]; then cmd_list; exit 0; fi
 
-SLOT=""
+SLOT="${AGY_SLOT:-}"   # 插件形态：command=agy-acc + env={AGY_SLOT:N}
 ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -237,11 +238,11 @@ while [[ $# -gt 0 ]]; do
     --login) MODE=login; shift ;;
     --)      shift; ARGS+=("$@"); break ;;
     -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) if [[ -z "$SLOT" ]]; then SLOT="$1"; else ARGS+=("$1"); fi; shift ;;
+    *) if [[ -z "$SLOT" && "$1" != -* ]]; then SLOT="$1"; else ARGS+=("$1"); fi; shift ;;
   esac
 done
 
-[[ -n "$SLOT" ]] || die "缺少槽位名。用法：$0 <槽位> [agy 参数...]（$0 list 看槽位）"
+[[ -n "$SLOT" ]] || die "缺少槽位名。用法：$0 <槽位> [agy 参数...]（$0 list 看槽位；也可用 AGY_SLOT=<槽位>）"
 
 case "$MODE" in
   check) cmd_check "$SLOT" ;;
