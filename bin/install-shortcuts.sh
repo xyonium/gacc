@@ -248,7 +248,7 @@ foreach (\$n in @($ACCT_PS)) {
     Write-Output ('skip: account ' + \$n + ' already has ' + \$existing[\$n])
     continue
   }
-  \$name = ('Firefox 账户 {0:D2}' -f \$n)
+  \$name = ('Firefox acc{0:D2}' -f \$n)
   \$lnk = Join-Path \$desktop (\$name + '.lnk')
   \$s = \$sh.CreateShortcut(\$lnk)
   \$s.TargetPath = \$wsl
