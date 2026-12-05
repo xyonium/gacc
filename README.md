@@ -138,6 +138,18 @@ GACC_PX_USER=alice GACC_PX_PASS=secret \
 用环境变量（`GACC_PX_PASS=... ./bin/assign-proxies.sh`）或者事后清 history。
 `--check` 内部用 `ALL_PROXY` 环境变量传代理，密码不会出现在 curl 的命令行参数里。
 
+### 快捷方式不会被重复生成
+
+你可以把自己生成的 `gacc-accNN.desktop` 改名（比如 `工作.desktop`）方便记忆，再跑安装脚本
+**不会**又冒出一个同账户的图标。
+
+判据：目标目录里已存在**调用 `gacc <同一个账户号>`** 的 `.desktop` 就跳过（`--force` 强制重建）。
+只改文件名 / `Name` / `Comment` 都不影响识别；`gacc 01` 这种前导零也认。
+不调用 `gacc` 的程序（哪怕 Comment 里正好有数字）不会被误判——这一点很重要，否则
+`--as-default` 有可能把别的程序设成默认浏览器。
+
+Windows 的 `.lnk` 同理：按 `Arguments` 里的 `-e <path>/gacc <N>` 判重，`--force` 也生效。
+
 ### 升级 Firefox（便携版，不归 apt/snap 管）
 
 ```bash

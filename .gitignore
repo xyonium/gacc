@@ -16,3 +16,6 @@ share/
 .verify/
 .smoke*
 *.log
+firefox.prev/
+firefox.new/
+firefox.broken.*/

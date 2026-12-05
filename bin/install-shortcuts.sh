@@ -18,6 +18,7 @@ GACC="$ROOT/bin/gacc"
 ACCOUNTS=""
 MODE=user
 DRY=0
+FORCE=0
 RC=0
 OUTDIR=""
 NO_WIN=0
@@ -34,6 +35,7 @@ while [[ $# -gt 0 ]]; do
     --with-fonts) WITH_FONTS=1; shift ;;
     --as-default) AS_DEFAULT="${2:?--as-default 后面要跟账户号}"; shift 2 ;;
     --revert-default) REVERT=1; shift ;;
+    --force)    FORCE=1; shift ;;
     --dry-run)  DRY=1; shift ;;
     -h|--help)  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "不认识的参数：$1" >&2; exit 1 ;;
@@ -80,8 +82,48 @@ fi
 
 # ---------------- 1) .desktop ----------------
 if (( ! DRY )); then mkdir -p "$APP_DIR" 2>/dev/null || sudo mkdir -p "$APP_DIR"; fi
+
+# 已经存在指向同一账户的 .desktop 就跳过（用户可能改过文件名/显示名）
+# 判据：Exec 里出现 gacc <账户号>（允许中间有其他字符，但不许号相同前缀），
+#       或 Comment 里出现独立的账户号
+# 从一个 Exec/TryExec 值里取出 gacc 后面的账户号（按整数，支持 01）
+acct_in_exec() {
+  local ex="$1" raw
+  printf '%s' "$ex" | grep -q 'gacc' || return 1
+  raw="$(printf '%s' "$ex" | grep -oE 'gacc[^0-9]*[0-9]+' | head -1 | grep -oE '[0-9]+$')"
+  [[ -n "$raw" ]] && printf '%s' "$((10#$raw))"
+}
+
+# 已经存在指向同一账户的 .desktop 就跳过（用户可能改过文件名/显示名）
+# 规则：必须以调用 gacc 为前提；账户号按整数比较；Comment 只在文件本身引用 gacc 时作补充判据
+#       —— 否则会把别的程序（Comment 里碰巧有数字）误判成我们的，甚至被 --as-default 设成默认浏览器
+shortcut_for_account() {  # $1=账户号；命中则打印文件路径并返回 0
+  local n="$1" f ex try cm a
+  for f in "$APP_DIR"/*.desktop; do
+    [[ -f "$f" ]] || continue
+    ex="$(sed -n 's/^Exec=//p' "$f" 2>/dev/null | head -1)"
+    try="$(sed -n 's/^TryExec=//p' "$f" 2>/dev/null | head -1)"
+    grep -q 'gacc' <<<"$ex$try" || continue      # 不调用 gacc 的一律不算
+    if a="$(acct_in_exec "$ex")"; then
+      [[ "$a" == "$n" ]] && { printf '%s\n' "$f"; return 0; }
+    elif a="$(acct_in_exec "$try")"; then
+      [[ "$a" == "$n" ]] && { printf '%s\n' "$f"; return 0; }
+    fi
+    # Exec 里解析不出账户号时，才退一步看 Comment（仍要求该文件引用 gacc）
+    cm="$(sed -n 's/^Comment=//p' "$f" 2>/dev/null | head -1)"
+    if [[ -z "$a" && -n "$cm" ]] && printf '%s' "$cm" | grep -qE "(^|[^0-9A-Za-z])0*${n}([^0-9A-Za-z]|$)"; then
+      printf '%s\n' "$f"; return 0
+    fi
+  done
+  return 1
+}
+
 for n in $ACCOUNTS; do
   f="$APP_DIR/gacc-acc$(printf '%02d' "$n").desktop"
+  if (( ! FORCE )) && hit="$(shortcut_for_account "$n")"; then
+    echo "= 账户 $n 已有快捷方式：$(basename "$hit")，跳过（要重建加 --force）"
+    continue
+  fi
   body="[Desktop Entry]
 Type=Application
 Version=1.0
@@ -98,17 +140,23 @@ StartupWMClass=gacc-$n"
   if (( DRY )); then
     echo "--- $f ---"; printf '%s\n' "$body"; echo
   else
-    printf '%s\n' "$body" > "$f"
-    chmod 644 "$f"
-    echo "✔ $f"
+    if printf '%s\n' "$body" > "$f" 2>/dev/null; then
+      chmod 644 "$f" 2>/dev/null || true
+      echo "✔ $f"
+    else
+      echo "✘ 写不进 $f（权限？），跳过账户 $n" >&2
+      RC=1
+    fi
     # 开始菜单能认，但第一次可能要刷新一下
   fi
 done
 
 # ---------------- 1.5) 设为 Linux 默认浏览器 ----------------
 if [[ -n "$AS_DEFAULT" ]]; then
-  f="$APP_DIR/gacc-acc$(printf '%02d' "$AS_DEFAULT").desktop"
-  [[ -f "$f" ]] || { echo "找不到 $f，先生成快捷方式" >&2; exit 1; }
+  if ! f="$(shortcut_for_account "$AS_DEFAULT")"; then
+    f="$APP_DIR/gacc-acc$(printf '%02d' "$AS_DEFAULT").desktop"
+    [[ -f "$f" ]] || { echo "找不到账户 $AS_DEFAULT 的快捷方式，先生成" >&2; exit 1; }
+  fi
   if (( DRY )); then
     echo "（dry-run）会执行：xdg-settings set default-web-browser $(basename "$f")"
   else
@@ -122,8 +170,10 @@ if [[ -n "$AS_DEFAULT" ]]; then
       echo "   （原默认浏览器已记录：$PREV）"
     fi
     update-desktop-database "$APP_DIR" 2>/dev/null || true
-    xdg-mime default "$(basename "$f")" x-scheme-handler/http x-scheme-handler/https \
-      text/html application/xhtml+xml 2>/dev/null || true
+    if ! xdg-mime default "$(basename "$f")" x-scheme-handler/http x-scheme-handler/https \
+         text/html application/xhtml+xml 2>/dev/null; then
+      echo "  ! xdg-mime 设置失败（http/https 关联可能没生效）" >&2; RC=1
+    fi
     if xdg-settings set default-web-browser "$(basename "$f")"; then
       echo "✔ Linux 默认浏览器已设为 $(basename "$f")"
       echo "  验证：xdg-settings get default-web-browser  →  $(xdg-settings get default-web-browser 2>/dev/null)"
@@ -185,12 +235,24 @@ if (( ! NO_WIN )) && command -v powershell.exe >/dev/null 2>&1; then
 \$wsl = Join-Path \$env:SystemRoot 'System32\wsl.exe'
 \$ffIcon = 'C:\Program Files\Mozilla Firefox\firefox.exe,0'
 \$sh = New-Object -ComObject WScript.Shell
+# 先扫一遍桌面上已有的 .lnk：只要已经有一个指向同一个账户，就跳过（用户可能改过名字）
+\$existing = @{}
+Get-ChildItem -Path \$desktop -Filter '*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {
+  try {
+    \$arg = \$sh.CreateShortcut(\$_.FullName).Arguments
+    if (\$arg -match '-e\s+.*gacc"?\s+0*(\d+)(\s|$)') { \$existing[[int]\$Matches[1]] = \$_.Name }
+  } catch { }
+}
 foreach (\$n in @($ACCT_PS)) {
+  if ((!\$env:GACC_FORCE_LNK) -and \$existing.ContainsKey(\$n)) {
+    Write-Output ('skip: account ' + \$n + ' already has ' + \$existing[\$n])
+    continue
+  }
   \$name = ('Firefox 账户 {0:D2}' -f \$n)
   \$lnk = Join-Path \$desktop (\$name + '.lnk')
   \$s = \$sh.CreateShortcut(\$lnk)
   \$s.TargetPath = \$wsl
-  \$s.Arguments = '-d $PS_DISTRO -e $PS_GACC ' + \$n
+  \$s.Arguments = '-d ' + '$PS_DISTRO' + ' -e "' + '$PS_GACC' + '" ' + \$n
   \$s.WorkingDirectory = \$env:USERPROFILE
   \$s.WindowStyle = 7
   \$s.IconLocation = \$ffIcon
@@ -205,7 +267,8 @@ PSEOF
   else
     echo
     echo "生成 Windows 桌面快捷方式（发行版 $DISTRO）…"
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$PS")" 2>&1 | tr -d '\r'
+    GACC_FORCE_LNK="$(( FORCE ))" powershell.exe -NoProfile -ExecutionPolicy Bypass \
+      -File "$(wslpath -w "$PS")" 2>&1 | tr -d '\r'
   fi
 fi
 
