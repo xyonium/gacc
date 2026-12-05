@@ -138,6 +138,12 @@ GACC_PX_USER=alice GACC_PX_PASS=secret \
 用环境变量（`GACC_PX_PASS=... ./bin/assign-proxies.sh`）或者事后清 history。
 `--check` 内部用 `ALL_PROXY` 环境变量传代理，密码不会出现在 curl 的命令行参数里。
 
+### 快捷方式只做桌面（开始菜单为什么没有）
+
+WSLg 的「开始菜单」只收录 `/usr/share/applications` 里的**系统级**条目，用户级
+`~/.local/share/applications/` 不会出现在里面（用 `--system` 装到系统目录才行，需要 sudo）。
+桌面上的 `.lnk` 由脚本末尾的 PowerShell 段生成，不受这个限制——所以默认只保证桌面图标可用。
+
 ### 快捷方式不会被重复生成
 
 你可以把自己生成的 `gacc-accNN.desktop` 改名（比如 `工作.desktop`）方便记忆，再跑安装脚本
@@ -158,7 +164,12 @@ Windows 的 `.lnk` 同理：按 `Arguments` 里的 `-e <path>/gacc <N>` 判重�
 ./bin/update-firefox.sh                # 真正替换（旧目录留作 firefox.prev）
 ./bin/update-firefox.sh --rollback     # 回滚
 ./bin/update-firefox.sh --proxy socks5h://127.0.0.1:21001   # 下载慢时走代理
+./bin/update-firefox.sh --make-shortcut  # 生成桌面「Update Firefox」一键升级图标
+./bin/update-firefox.sh --auto           # 自动关浏览器 + 自动挑中继当下载代理
 ```
+
+`--auto` 会先关掉所有账户（标签页有会话恢复），再挑一个正在监听的中继做下载代理，
+然后走完整流程。桌面上的「Update Firefox」图标就是跑 `--auto`。
 
 用的是 Mozilla 官方便携 tarball，**apt / snap 都管不到**（Ubuntu 22.04 的
 `apt install firefox` 只是 snap 转换包）。升级只替换 `firefox/` 目录，

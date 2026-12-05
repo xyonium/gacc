@@ -29,6 +29,8 @@ BASE_URL="https://download-installer.cdn.mozilla.net/pub/firefox/releases"
 CHECK=0
 DRY=0
 ROLLBACK=0
+AUTO=0
+MAKE_SHORTCUT=0
 
 say()  { printf '\n\033[32m==>\033[0m %s\n' "$*"; }
 ok()   { printf '    \033[32m✔\033[0m %s\n' "$*"; }
@@ -40,6 +42,8 @@ while [[ $# -gt 0 ]]; do
     --check)   CHECK=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --rollback) ROLLBACK=1; shift ;;
+    --auto)    AUTO=1; shift ;;
+    --make-shortcut) MAKE_SHORTCUT=1; shift ;;
     --version) VERSION="${2:?}"; shift 2 ;;
     --lang)    LANG_="${2:?}"; shift 2 ;;
     --proxy)   DL_PROXY="${2:?}"; shift 2 ;;
@@ -62,6 +66,51 @@ latest_version() {
 
 running() { ps -eo comm= 2>/dev/null | grep -qx 'firefox' || ps -eo comm= 2>/dev/null | grep -qx 'firefox-bin'; }
 
+
+# 生成「一键升级」入口：Linux .desktop + Windows 桌面 .lnk
+make_shortcut() {
+  local d="$HOME/.local/share/applications"
+  mkdir -p "$d" 2>/dev/null || true
+  if cat > "$d/update-firefox.desktop" <<DESK 2>/dev/null
+[Desktop Entry]
+Type=Application
+Name=升级 Firefox
+Comment=下载并校验最新便携版 Firefox（会先关闭所有账户）
+Exec=$ROOT/bin/update-firefox.sh --auto
+Icon=firefox
+Terminal=true
+Categories=System;
+DESK
+  then
+    ok "Linux 入口：$d/update-firefox.desktop（跑起来会开终端窗口）"
+  else
+    warn "写不进 $d（权限？），跳过 Linux 入口"
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    local ps; ps="$(mktemp --suffix=.ps1)"
+    printf '\xef\xbb\xbf' > "$ps"
+    cat >> "$ps" <<'PSEOF'
+$desktop = [Environment]::GetFolderPath('Desktop')
+$wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+$sh = New-Object -ComObject WScript.Shell
+$lnk = Join-Path $desktop 'Update Firefox.lnk'
+$s = $sh.CreateShortcut($lnk)
+$s.TargetPath = $wsl
+$s.Arguments = '-d Ubuntu -e __FF_UPDATE__ --auto'
+$s.WorkingDirectory = $env:USERPROFILE
+$s.IconLocation = "$env:SystemRoot\System32\shell32.dll,238"
+$s.Description = 'Download and verify the latest portable Firefox'
+$s.Save()
+Write-Output ('created: ' + $lnk)
+PSEOF
+    sed -i "s|__FF_UPDATE__|$ROOT/bin/update-firefox.sh|" "$ps"
+    GACC_FORCE_LNK=0 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$ps")" 2>&1 | tr -d '\r' | sed 's/^/    /'
+    rm -f "$ps"
+  else
+    warn "没有 powershell.exe，跳过 Windows 桌面图标"
+  fi
+}
+
 # ---------------------------------------------------------------- 回滚
 if (( ROLLBACK )); then
   [[ -d "$PREV" ]] || die "没有 $PREV，无版本可回滚"
@@ -71,6 +120,8 @@ if (( ROLLBACK )); then
   ok "已回滚到 $(cur_version "$DIR")"
   exit 0
 fi
+
+if (( MAKE_SHORTCUT )); then make_shortcut; exit 0; fi
 
 CUR="$(cur_version "$DIR")"
 [[ -n "$CUR" ]] || die "$DIR 看起来不是便携版 Firefox 目录（找不到 application.ini）"
@@ -85,7 +136,33 @@ printf '    当前 : %s\n    目标 : %s\n' "$CUR" "$VERSION"
 if [[ "$CUR" == "$VERSION" ]]; then ok "已经是最新，无需升级"; exit 0; fi
 (( CHECK )) && { echo; echo "（--check 只看版本，不做任何改动）"; exit 0; }
 
-running && die "还有 Firefox 在运行：先全部关掉（./bin/gacc N --stop），否则目录替换会失败"
+if running; then
+  if (( AUTO )); then
+    say "关闭正在运行的浏览器"
+    for prof in "$ROOT"/profiles/acc*; do
+      [[ -d "$prof" ]] || continue
+      n="$(basename "$prof" | sed 's/^acc0*//')"
+      "$ROOT/bin/gacc" "$n" --stop >/dev/null 2>&1 || true
+    done
+    sleep 2
+    running && die "还有 Firefox 没关掉，请手动关闭后重试"
+    ok "已全部关闭（重新打开后会自动恢复标签页）"
+  else
+    die "还有 Firefox 在运行：先全部关掉（./bin/gacc N --stop），否则目录替换会失败"
+  fi
+fi
+
+# --auto：挑一个正在监听的中继当下载代理（国内直连 Mozilla 常常很慢）
+if (( AUTO )) && [[ -z "$DL_PROXY" ]]; then
+  for rp in "$ROOT"/runtime/acc*/relay.port; do
+    [[ -f "$rp" ]] || continue
+    p="$(cat "$rp" 2>/dev/null)"; [[ -n "$p" ]] || continue
+    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      exec 3<&- 2>/dev/null || true
+      DL_PROXY="socks5h://127.0.0.1:$p"; ok "下载走本地中继：$DL_PROXY"; break
+    fi
+  done
+fi
 
 # ---------------------------------------------------------------- 下载 + 校验
 URL="${BASE_URL}/${VERSION}/linux-x86_64/${LANG_}/firefox-${VERSION}.tar.xz"
