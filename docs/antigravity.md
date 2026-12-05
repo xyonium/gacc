@@ -209,3 +209,27 @@ AGSW_HOME=/tmp/agsw-test ./bin/agsw stop t1
 给 DeepSeek Harness 当子代理时，把 `--env` 的输出塞进插件的账号配置即可；
 MCP 走 agy 自己的 `$HOME/.gemini/config/mcp_config.json`（或工作区 `.agents/mcp_config.json`），
 不需要插件转发。
+### 端到端验证记录（2026-12-05，槽位 2）
+
+```bash
+./bin/agy-acc 2 acp --login     # 终端授权：开链接 → 贴回 code
+# Logged in as xu1142507@gmail.com
+./bin/agy-acc 2 usage           # Weekly 93% / Five-hour 100%
+./bin/agy-acc 2 -p "Reply with exactly: PONG" --output-format json
+# {"status":"SUCCESS","response":"PONG","duration_seconds":2.59}
+```
+
+让 agy 自己执行 `curl https://api.ipify.org`，返回 `129.146.247.77`，与
+`curl -x socks5h://127.0.0.1:21002` 一致 —— 说明 HOME 与代理都确实作用到了 agy 进程。
+
+接 DSH 子智能体插件的冒烟验证（不装进 profile 也能跑）：
+
+```bash
+git clone --depth 1 https://github.com/PipeDream941/dsh-subagent-antigravity /tmp/dsh-sub
+ln -s "$(npm root -g 2>/dev/null || echo)/@deepseek-ai/schemastery" /tmp/dsh-sub/node_modules/@deepseek-ai/ 2>/dev/null || true
+AGY_SLOT=2 npm --prefix /tmp/dsh-sub run smoke -- --command "$PWD/bin/agy-acc" \
+  --model gemini-4-hydrogen-medium --json
+# {"ok":true,"version":"1.5.25","answer":"PONG","durationMs":8626}
+```
+
+注意：`agy-acc 2 acp --login` 才是登录入口；裸 `agy-acc 2 login` 等价于 `--slot-login`。
