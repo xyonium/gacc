@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck
-          shellcheck -S warning bin/gacc bin/gen-fonts.sh bin/install-shortcuts.sh bin/install-antigravity.sh bin/agsw deploy-gacc.sh
+          shellcheck -S warning bin/gacc bin/gen-fonts.sh bin/install-shortcuts.sh bin/install-antigravity.sh bin/assign-proxies.sh bin/update-firefox.sh bin/agsw deploy-gacc.sh
 
       - name: validate json
         run: |
@@ -40,3 +40,13 @@ jobs:
             exit 1
           fi
           echo "ok: 未使用企业策略"
+
+      - name: 仓库里不该有大的二进制文件
+        run: |
+          big=$(git ls-files -z | xargs -0 du -k 2>/dev/null | awk '$1 > 2048 {print $2}')
+          if [ -n "$big" ]; then
+            echo "这些被跟踪的文件超过 2MB，应该加到 .gitignore："
+            echo "$big"
+            exit 1
+          fi
+          echo "OK：没有超过 2MB 的被跟踪文件"
