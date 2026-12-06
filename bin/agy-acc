@@ -508,10 +508,14 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
   # flock 进程里，agy 及其子进程不会继承锁 fd（否则残留孙进程会永久占锁）。
   if [[ "${AGY_SLOT_LOCK:-1}" != "0" ]]; then
     lock_wait="${AGY_SLOT_LOCK_WAIT:-300}"
+    # 只读查询（usage/models/--version）不该等一次长任务：给个短超时快速失败
+    case " $* " in
+      *" usage "* | *" models "* | *" --version "*) lock_wait="${AGY_SLOT_LOCK_WAIT_META:-5}" ;;
+    esac
     if ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
       info "槽位 $name 已有 agy 在运行，排队最多 ${lock_wait}s（AGY_SLOT_LOCK=0 可关）"
       if ! flock -o -w "$lock_wait" "$d/.agy.lock" true 2>/dev/null; then
-        die "槽位 $name 排队 ${lock_wait}s 仍被占用，放弃本次运行"
+        die "槽位 $name 忙（有 agent 在跑）；只读查询最多等 ${lock_wait}s，可等它结束或 AGY_SLOT_LOCK=0"
       fi
     fi
     exec flock -o -w "$lock_wait" "$d/.agy.lock" env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
