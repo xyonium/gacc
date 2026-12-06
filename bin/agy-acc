@@ -16,6 +16,15 @@
 #    ./bin/agy-acc 4 --shell           进一个该槽位环境的交互 shell
 #    ./bin/agy-acc 4 login             一次性登录 agy（弹窗指向 gacc 4 号；等价 --slot-login）
 #    AGY_SLOT=4 ./bin/agy-acc --version  不给槽位时用环境变量（供 DSH 插件 command+env 调用）
+#    ./bin/agy-acc mcp                 各槽位 MCP 配置是否与模板一致
+#    ./bin/agy-acc mcp sync all        按 etc/agy-mcp.json 重新生成所有槽位的 MCP 配置
+#    ./bin/agy-acc mcp diff 2          看槽位 2 与模板的差异
+#    ./bin/agy-acc mcp show 2 --reveal 看渲染结果（默认把 token 类字段打码）
+#
+#  环境变量：AGY_SLOT_LOCK=0 关槽位串行锁；AGY_SLOT_LOCK_WAIT=300 排队上限秒数；
+#            AGY_NO_PROXY / AGY_NO_PROXY_EXTRA 调整直连名单（默认含私有网段）；
+#            AGY_MCP_SYNC=0 关 MCP 自动同步；AGY_MCP_TEMPLATE / AGY_MCP_ENV 换模板与密钥文件。
+#  本地配置：etc/agy-acc.env（gitignore）里的 KEY=VALUE 会自动导出，用于公司域等私有值。
 #
 #  槽位名直接用账户号最省事：slot 4 ↔ gacc 4 号 profile ↔ runtime/acc04/relay.port。
 #  非数字槽位用 --gacc N 指定出口账户。
@@ -26,15 +35,38 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AGSW_HOME="${AGSW_HOME:-$HOME/.local/share/agsw}"
 SLOTS="$AGSW_HOME/slots"
 RUNTIME="${GACC_RUNTIME:-$ROOT/runtime}"
+LOCAL_ENV="${GACC_LOCAL_ENV:-$ROOT/etc/agy-acc.env}"
+# 只认 KEY=VALUE，不 source，避免本地文件里的代码被执行；同名环境变量优先。
+if [[ -f "$LOCAL_ENV" ]]; then
+  while IFS='=' read -r _k _v; do
+    [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    [[ -n "${!_k:-}" ]] && continue
+    export "$_k=$_v"
+  done < "$LOCAL_ENV"
+fi
 # agy 是 Go 程序，net/http 的 ProxyFromEnvironment 只认 socks5，不认 socks5h
 SCHEME="${GACC_PROXY_SCHEME:-socks5}"
+# MCP 的 savorcare 内网域名走 relay 出口不可达，必须直连：Go 的 net/http 认 NO_PROXY 后缀匹配。
+# Go 的 NO_PROXY 在 DNS 解析前按 URL 里的 host 字面量匹配：
+#   - 域名/后缀（.savorcare.com）匹配主机名，子域一并覆盖
+#   - 网段（10.0.0.0/8）只匹配 URL 里直接写 IP 的情况
+#   - 域名解析到私有 IP 不会因为网段规则而绕过代理，所以两类都要给
+NO_PROXY_DEFAULT="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10,.local,.internal,.lan,.svc"
+NO_PROXY_EXTRA="${AGY_NO_PROXY_EXTRA:-}"      # 追加项，逗号分隔（公司域写这里，不进公开仓库）
+NO_PROXY_VALUE="${AGY_NO_PROXY:-$NO_PROXY_DEFAULT}"
+if [[ -n "$NO_PROXY_EXTRA" ]]; then NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_EXTRA"; fi
 GACC_ACC=""
 MODE=run
 
 say()  { printf '%s\n' "$*"; }
+info() { printf '%s\n' "$*" >&2; }
 step() { printf '\n\033[32m==>\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 warn() { printf '\033[33m!\033[0m %s\n' "$*" >&2; }
+
+usage() {
+  awk 'NR > 1 && /^# ={5,}/ { n++; if (n >= 2) exit; next } NR > 1 && n == 1 { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+}
 
 slot_dir() { printf '%s/%s' "$SLOTS" "$1"; }
 
@@ -55,7 +87,7 @@ relay_port() {  # $1=槽位名  $2=账户号（可空）
   if [[ -z "$pf" && -f "$(slot_dir "$1")/relay.port" ]]; then
     pf="$(slot_dir "$1")/relay.port"
   fi
-  [[ -n "$pf" ]] && tr -d '[:space:]' < "$pf"
+  if [[ -n "$pf" ]]; then tr -d '[:space:]' < "$pf"; fi
 }
 
 # 登录态：agy CLI 只认自己的 antigravity-cli 凭据，不认 GUI 的 oauth_creds.json
@@ -95,9 +127,34 @@ cmd_list() {
     port="$(relay_port "$name" "$acc")"
     printf '%-8s %-16s %-10s %-8s %s\n' \
       "$name" "$(login_state "$d")" "${port:-—}" \
-      "$([[ -n "$port" ]] && echo "socks5h" || echo 无)" "$d"
+      "$([[ -n "$port" ]] && echo "$SCHEME" || echo 无)" "$d"
   done
 }
+
+# 填充 SLOT_ENV_ARGS：三条 exec 路径共用一份，避免各写一遍漂移。
+build_slot_env() {  # $1=槽位名
+  local name="$1" d acc port url
+  d="$(slot_dir "$name")"
+  acc="${GACC_ACC:-$name}"
+  [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
+  port="$(relay_port "$name" "$acc")"
+  SLOT_ENV_ARGS=(
+    "HOME=$d/home"
+    "XDG_CONFIG_HOME=$d/home/.config"
+    "XDG_CACHE_HOME=$d/cache"
+    "GSETTINGS_BACKEND=memory"
+    "NO_PROXY=$NO_PROXY_VALUE"
+    "no_proxy=$NO_PROXY_VALUE"
+  )
+  if [[ -n "$port" ]]; then
+    url="$SCHEME://127.0.0.1:$port"
+    SLOT_ENV_ARGS+=(
+      "ALL_PROXY=$url" "HTTP_PROXY=$url" "HTTPS_PROXY=$url"
+      "all_proxy=$url" "http_proxy=$url" "https_proxy=$url"
+    )
+  fi
+}
+SLOT_ENV_ARGS=()
 
 cmd_check() {  # $1=槽位名
   local name="$1" d acc port h
@@ -118,12 +175,15 @@ cmd_check() {  # $1=槽位名
   [[ -f "$h/.gemini/config/mcp_config.json" ]] \
     && say "MCP 配置   : $h/.gemini/config/mcp_config.json" \
     || say "MCP 配置   : 无（可放工作区 .agents/mcp_config.json）"
+  say "MCP 同步   : $(mcp_state "$name")"
+  say "锁         : $([[ -e "$d/.agy.lock" ]] && echo "有 .agy.lock（排队 ${AGY_SLOT_LOCK_WAIT:-300}s 上限）" || echo '未使用')"
+  say "NO_PROXY   : $NO_PROXY_VALUE"
   if [[ -z "$port" ]]; then
     warn "没有出口端口，agy 会走本机直连——账号与会话 IP 就对不上了"
   fi
   case "$(login_state "$d")" in
-    未登录) warn "该槽位没有任何登录态；agy 需要单独登录：$0 login $name" ;;
-    仅\ GUI*) warn "只有 GUI 登录态，agy CLI 不认；补一次：$0 login $name" ;;
+    未登录) warn "该槽位没有任何登录态；agy 需要单独登录：$0 $name login" ;;
+    仅\ GUI*) warn "只有 GUI 登录态，agy CLI 不认；补一次：$0 $name login" ;;
   esac
 }
 
@@ -143,35 +203,35 @@ cmd_env() {  # $1=槽位名
     printf 'HTTPS_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
     printf 'HTTP_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
   fi
-  printf 'NO_PROXY=127.0.0.1,localhost\n'
+  printf 'NO_PROXY=%s\n' "$NO_PROXY_VALUE"
 }
 
 # 一次性登录：把登录弹窗指到该槽位的 gacc 浏览器，再跑交互式 agy
 cmd_login() {  # $1=槽位名
-  local name="$1" d acc port setter
+  local name="$1" d acc port bin setter
   d="$(slot_dir "$name")"
   [[ -d "$d" ]] || die "槽位 $name 不存在：$d"
   acc="${GACC_ACC:-$name}"
   [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
   port="$(relay_port "$name" "$acc")"
+  slot_exists "$name" || die "槽位 $name 不存在：$d"
   setter="$ROOT/bin/install-shortcuts.sh"
   if [[ -n "$acc" && -x "$setter" ]]; then
     "$setter" --accounts "$acc" --as-default "$acc" >/dev/null 2>&1 \
       && say "✔ 登录弹窗已指向 gacc 账户 $acc" \
       || warn "默认浏览器切换失败，登录弹窗可能落到别的浏览器"
   fi
+  sync_mcp "$name" || true
   step "在槽位 $name 里登录 agy（完成 Google 授权后 Ctrl-C 退出即可）"
   say "  凭据会落在 $d/home/.gemini/antigravity-cli/"
-  exec env \
-    HOME="$d/home" \
-    XDG_CONFIG_HOME="$d/home/.config" \
-    XDG_CACHE_HOME="$d/cache" \
-    GSETTINGS_BACKEND=memory \
-    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
-    NO_PROXY=127.0.0.1,localhost \
-    "$(find_agy)" 
+  bin="$(find_agy || true)"
+  [[ -n "$bin" ]] || die "找不到 agy。装：curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  build_slot_env "$name"
+  if [[ "${AGY_SLOT_LOCK:-1}" != "0" ]]; then
+    exec flock -o -w "${AGY_SLOT_LOCK_WAIT:-300}" "$d/.agy.lock" \
+      env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin"
+  fi
+  exec env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin"
 }
 
 cmd_shell() {  # $1=槽位名
@@ -180,23 +240,240 @@ cmd_shell() {  # $1=槽位名
   acc="${GACC_ACC:-$name}"
   [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
   port="$(relay_port "$name" "$acc")"
+  sync_mcp "$name" || true
   step "进入槽位 $name 的 shell（exit 退出）"
   say "HOME=$d/home  代理=${port:+$SCHEME://127.0.0.1:$port}"
-  exec env \
-    HOME="$d/home" \
-    XDG_CONFIG_HOME="$d/home/.config" \
-    XDG_CACHE_HOME="$d/cache" \
-    GSETTINGS_BACKEND=memory \
-    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
-    NO_PROXY=127.0.0.1,localhost \
-    "${SHELL:-/bin/bash}"
+  slot_exists "$name" || die "槽位 $name 不存在：$d"
+  build_slot_env "$name"
+  exec env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "${SHELL:-/bin/bash}"
+}
+
+# --------------------------------------------------------------- MCP 模板
+# 模板是唯一真相源（etc/agy-mcp.json，可提交；环境相关地址与密钥用 ${VAR}），
+# 密钥值放 etc/agy-mcp.env（gitignore）。每次 run/login/shell 前渲染到该槽位的
+# ~/.gemini/config/mcp_config.json；手改槽位里的文件会在下次运行时被覆盖。
+#   {{SLOT}} {{HOME}} {{GACC_ROOT}}  路径占位
+#   ${VAR}                           etc/agy-mcp.env 或环境变量（环境变量优先）
+MCP_TEMPLATE="${AGY_MCP_TEMPLATE:-$ROOT/etc/agy-mcp.json}"
+MCP_ENVFILE="${AGY_MCP_ENV:-$ROOT/etc/agy-mcp.env}"
+
+mcp_target() { printf '%s/%s/home/.gemini/config/mcp_config.json' "$SLOTS" "$1"; }
+slot_exists() { [[ -d "$(slot_dir "$1")" ]]; }
+valid_slot_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+require_slot() {  # 名字合法且目录存在，否则退出
+  valid_slot_name "$1" || die "非法槽位名：$1"
+  slot_exists "$1" || die "槽位 $1 不存在：$(slot_dir "$1")"
+}
+
+mcp_render() {  # $1=槽位  $2=1 打码/0 明文 -> stdout；返回 3=无模板
+  local slot="$1" redact="${2:-0}"
+  [[ -f "$MCP_TEMPLATE" ]] || return 3
+  MCP_SLOT="$slot" MCP_HOME="$SLOTS/$slot/home" MCP_ROOT="$ROOT" MCP_REDACT="$redact" \
+  python3 - "$MCP_TEMPLATE" "$MCP_ENVFILE" <<'PY'
+import json, os, re, sys
+
+path, env_path = sys.argv[1], sys.argv[2]
+slot, home, root = os.environ["MCP_SLOT"], os.environ["MCP_HOME"], os.environ["MCP_ROOT"]
+redact = os.environ.get("MCP_REDACT") == "1"
+
+
+def parse_env(file):
+    """KEY=VALUE lines; optional `export `; quotes only when paired."""
+    out = {}
+    if not os.path.isfile(file):
+        return out
+    for line in open(file, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.lstrip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        if key:
+            out[key] = val
+    return out
+
+
+values = parse_env(env_path)
+values.update(os.environ)  # explicit environment wins over the file
+
+try:
+    doc = json.load(open(path, encoding="utf-8"))
+except json.JSONDecodeError as exc:
+    sys.exit(f"MCP 模板不是合法 JSON：{exc}")
+if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers"), dict):
+    sys.exit("MCP 模板缺少 mcpServers 对象")
+
+placeholder = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def lookup(match):
+    name = match.group(1)
+    if name not in values:
+        sys.exit(f"MCP 模板缺变量：${{{name}}}（写进 {env_path} 或导出为环境变量）")
+    return values[name]
+
+
+def walk(node):
+    """Substitute inside JSON string values, never in the document text."""
+    if isinstance(node, str):
+        text = (node.replace("{{SLOT}}", slot)
+                    .replace("{{HOME}}", home)
+                    .replace("{{GACC_ROOT}}", root))
+        return placeholder.sub(lookup, text)
+    if isinstance(node, list):
+        return [walk(item) for item in node]
+    if isinstance(node, dict):
+        return {key: walk(value) for key, value in node.items()}
+    return node
+
+
+rendered = walk(doc)
+if redact:
+    for server in rendered["mcpServers"].values():
+        headers = server.get("headers")
+        if isinstance(headers, dict):
+            for key in headers:
+                if re.search(r"token|secret|key|password|auth|credential", key, re.I):
+                    headers[key] = "***REDACTED***"
+
+sys.stdout.write(json.dumps(rendered, indent=2, ensure_ascii=False) + "\n")
+PY
+}
+
+mcp_state() {  # $1=槽位名 -> 一行状态
+  local slot="$1" target rendered
+  target="$(mcp_target "$slot")"
+  [[ -f "$MCP_TEMPLATE" ]] || { echo "无模板"; return 0; }
+  if ! rendered="$(mcp_render "$slot" 0 2>/dev/null)"; then
+    echo "渲染失败（看：$0 mcp show $slot）"
+    return 0
+  fi
+  [[ -f "$target" ]] || { echo "未生成（下次运行自动生成）"; return 0; }
+  if printf '%s\n' "$rendered" | cmp -s - "$target"; then
+    echo "已同步"
+  else
+    echo "待同步（下次运行自动覆盖）"
+  fi
+}
+
+sync_mcp() {  # $1=槽位名；0=已就绪 1=失败 2=跳过（有 agy 在跑）
+  local slot="$1" d target tmp extra
+  [[ "${AGY_MCP_SYNC:-1}" == "0" ]] && return 0
+  [[ -f "$MCP_TEMPLATE" ]] || return 0
+  valid_slot_name "$slot" || { warn "非法槽位名：$slot"; return 1; }
+  slot_exists "$slot" || { warn "槽位 $slot 不存在，跳过 MCP 同步"; return 1; }
+  d="$(slot_dir "$slot")"
+  target="$(mcp_target "$slot")"
+
+  # 运行中的 agy 已经读过配置，改写只会在下次生效，还可能让正在跑的进程困惑
+  if [[ -e "$d/.agy.lock" ]] && ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
+    info "槽位 $slot 正在运行 agy，跳过本次 MCP 同步"
+    return 2
+  fi
+
+  mkdir -p "$(dirname "$target")" || { warn "无法创建目录：$(dirname "$target")"; return 1; }
+  tmp="$(mktemp "$target.tmp.XXXXXX")" || { warn "无法创建临时文件：$target"; return 1; }
+  if ! mcp_render "$slot" 0 > "$tmp"; then
+    rm -f "$tmp"
+    warn "MCP 模板渲染失败，槽位 $slot 保持原配置（详情：$0 mcp show $slot）"
+    return 1
+  fi
+  if [[ -f "$target" ]] && cmp -s "$tmp" "$target"; then
+    rm -f "$tmp"
+    chmod 600 "$target" 2>/dev/null || warn "无法收紧权限：$target"
+    return 0
+  fi
+  if [[ -f "$target" ]]; then
+    cp -p "$target" "$target.bak" 2>/dev/null || warn "无法备份 $target"
+    extra=""
+    while IFS= read -r k; do
+      [[ -n "$k" ]] || continue
+      jq -e --arg k "$k" '.mcpServers | has($k)' "$tmp" >/dev/null 2>&1 || extra="$extra $k"
+    done < <(jq -r '.mcpServers | keys[]' "$target" 2>/dev/null || true)
+    if [[ -n "$extra" ]]; then
+      warn "槽位 $slot 有模板外的 server 被覆盖：$extra（旧文件备份为 ${target}.bak）"
+    fi
+  fi
+  chmod 600 "$tmp" || { rm -f "$tmp"; warn "无法设置权限：$tmp"; return 1; }
+  mv -f "$tmp" "$target" || { rm -f "$tmp"; warn "写入失败：$target"; return 1; }
+  info "MCP 配置已同步：$target"
+  return 0
+}
+
+cmd_mcp() {
+  local sub="${1:-status}" slot="" reveal=0 d n tmp target failed=0
+  case "$sub" in
+    status | "")
+      say "模板    : $MCP_TEMPLATE$([[ -f "$MCP_TEMPLATE" ]] || echo '（缺失）')"
+      say "密钥    : $MCP_ENVFILE$([[ -f "$MCP_ENVFILE" ]] || echo '（缺失，可只用环境变量）')"
+      for d in "$SLOTS"/*/; do
+        [[ -d "$d" ]] || continue
+        n="$(basename "$d")"
+        printf '  %-6s %s\n' "$n" "$(mcp_state "$n")"
+      done
+      ;;
+    path)
+      say "模板: $MCP_TEMPLATE"
+      say "密钥: $MCP_ENVFILE"
+      ;;
+    show | diff)
+      slot="${2:-}"
+      if [[ "$slot" == "--reveal" ]]; then
+        reveal=1
+        slot="${3:-}"
+      fi
+      if [[ -z "$slot" ]]; then
+        for d in "$SLOTS"/*/; do
+          [[ -d "$d" ]] && { slot="$(basename "$d")"; break; }
+        done
+      fi
+      [[ -n "$slot" ]] || die "没有可用槽位"
+      slot_exists "$slot" || die "槽位 $slot 不存在"
+      if [[ "$sub" == show ]]; then
+        mcp_render "$slot" "$((1 - reveal))" || die "渲染失败"
+      else
+        tmp="$(mktemp)"
+        if ! mcp_render "$slot" "$((1 - reveal))" > "$tmp"; then
+          rm -f "$tmp"
+          die "渲染失败"
+        fi
+        target="$(mcp_target "$slot")"
+        if [[ -f "$target" ]]; then
+          diff -u "$target" "$tmp" || true
+        else
+          diff -u /dev/null "$tmp" || true
+        fi
+        rm -f "$tmp"
+      fi
+      ;;
+    sync)
+      slot="${2:-}"
+      if [[ -z "$slot" || "$slot" == all || "$slot" == --all ]]; then
+        for d in "$SLOTS"/*/; do
+          [[ -d "$d" ]] || continue
+          n="$(basename "$d")"
+          sync_mcp "$n" || [[ $? -eq 2 ]] || failed=1
+        done
+      else
+        sync_mcp "$slot" || [[ $? -eq 2 ]] || failed=1
+      fi
+      return "$failed"
+      ;;
+    *) die "未知子命令：$sub（status | show [--reveal] [槽位] | diff [--reveal] [槽位] | sync [槽位|all] | path）" ;;
+  esac
 }
 
 cmd_run() {  # $1=槽位名  其余=agy 参数
   local name="$1"; shift
-  local d acc port bin
+  local d acc port bin lock_wait
   d="$(slot_dir "$name")"
   [[ -d "$d" ]] || die "槽位 $name 不存在：$d（先：$ROOT/bin/agsw login $name）"
   acc="${GACC_ACC:-$name}"
@@ -210,22 +487,37 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
   fi
   [[ -n "$port" ]] || warn "没有 relay.port，走直连出口"
 
-  exec env \
-    HOME="$d/home" \
-    XDG_CONFIG_HOME="$d/home/.config" \
-    XDG_CACHE_HOME="$d/cache" \
-    GSETTINGS_BACKEND=memory \
-    ${port:+ALL_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTPS_PROXY=$SCHEME://127.0.0.1:$port} \
-    ${port:+HTTP_PROXY=$SCHEME://127.0.0.1:$port} \
-    NO_PROXY=127.0.0.1,localhost \
-    "$bin" "$@"
+  local sync_rc=0
+  sync_mcp "$name" || sync_rc=$?
+  if [[ $sync_rc -eq 1 ]]; then
+    if [[ ! -s "$(mcp_target "$name")" ]]; then
+      die "MCP 同步失败且槽位没有可用配置，拒绝启动（AGY_MCP_SYNC=0 可跳过）"
+    fi
+    warn "MCP 同步失败，沿用槽位现有配置"
+  fi
+  build_slot_env "$name"
+
+  # 同一槽位一次只允许一个 agy：并发委派在这里排队。用 flock -o 让锁留在
+  # flock 进程里，agy 及其子进程不会继承锁 fd（否则残留孙进程会永久占锁）。
+  if [[ "${AGY_SLOT_LOCK:-1}" != "0" ]]; then
+    lock_wait="${AGY_SLOT_LOCK_WAIT:-300}"
+    if ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
+      info "槽位 $name 已有 agy 在运行，排队最多 ${lock_wait}s（AGY_SLOT_LOCK=0 可关）"
+      if ! flock -o -w "$lock_wait" "$d/.agy.lock" true 2>/dev/null; then
+        die "槽位 $name 排队 ${lock_wait}s 仍被占用，放弃本次运行"
+      fi
+    fi
+    exec flock -o -w "$lock_wait" "$d/.agy.lock" env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
+  fi
+  exec env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
 }
 
 # ------------------------------------------------------------------ 参数
-[[ $# -ge 1 ]] || { sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+[[ $# -ge 1 ]] || { usage; exit 0; }
 
 if [[ "$1" == list ]]; then cmd_list; exit 0; fi
+# 带 AGY_SLOT（插件形态）时 `mcp` 透传给 agy；不带时才走本脚本的子命令
+if [[ "$1" == mcp && -z "${AGY_SLOT:-}" ]]; then shift; cmd_mcp "$@"; exit $?; fi
 
 SLOT="${AGY_SLOT:-}"   # 插件形态：command=agy-acc + env={AGY_SLOT:N}
 ARGS=()
@@ -238,7 +530,7 @@ while [[ $# -gt 0 ]]; do
     --slot-login) MODE=login; shift ;;
     --)      shift; ARGS+=("$@"); break ;;
     -h|--help)
-      if [[ $# -eq 1 && -z "$SLOT" ]]; then sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; fi
+      if [[ $# -eq 1 && -z "$SLOT" ]]; then usage; exit 0; fi
       ARGS+=("$1"); shift ;;
     *)
       if [[ -z "$SLOT" && "$1" != -* ]]; then SLOT="$1"
@@ -249,6 +541,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$SLOT" ]] || die "缺少槽位名。用法：$0 <槽位> [agy 参数...]（$0 list 看槽位；也可用 AGY_SLOT=<槽位>）"
+# 槽位名会拼进路径：拒绝 / . .. 之类，避免把写入带出槽位根目录
+valid_slot_name "$SLOT" || die "非法槽位名：$SLOT"
 
 case "$MODE" in
   check) cmd_check "$SLOT" ;;

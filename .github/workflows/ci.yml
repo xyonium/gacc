@@ -14,7 +14,7 @@ jobs:
       - name: bash syntax
         run: |
           set -e
-          for f in bin/gacc bin/gen-fonts.sh bin/install-shortcuts.sh deploy-gacc.sh; do
+          for f in bin/gacc bin/gen-fonts.sh bin/install-shortcuts.sh bin/agy-acc deploy-gacc.sh; do
             echo "== $f"
             bash -n "$f"
           done
