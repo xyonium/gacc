@@ -32,7 +32,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-AGSW_HOME="${AGSW_HOME:-$HOME/.local/share/agsw}"
+# 默认槽位根在 ~/.local/share/agsw；但当本脚本是从槽位内部被调用时（HOME 已经是
+# <agsw>/slots/N/home），再从 $HOME 推就会得到嵌套的错误路径，这里回退到上一层。
+if [[ -z "${AGSW_HOME:-}" ]]; then
+  case "$HOME" in
+    */slots/*/home) AGSW_HOME="${HOME%/slots/*}" ;;
+    *) AGSW_HOME="$HOME/.local/share/agsw" ;;
+  esac
+fi
 SLOTS="$AGSW_HOME/slots"
 RUNTIME="${GACC_RUNTIME:-$ROOT/runtime}"
 LOCAL_ENV="${GACC_LOCAL_ENV:-$ROOT/etc/agy-acc.env}"
