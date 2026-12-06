@@ -19,3 +19,6 @@ share/
 firefox.prev/
 firefox.new/
 firefox.broken.*/
+# agy-acc 的 MCP 模板密钥（Rancher token 等）
+etc/agy-mcp.env
+etc/agy-acc.env

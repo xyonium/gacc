@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "firecrawl": {
+      "serverUrl": "${FIRECRAWL_MCP_URL}",
+      "disabled": false
+    },
+    "context7": {
+      "serverUrl": "${CONTEXT7_MCP_URL}",
+      "disabled": false
+    },
+    "rancher": {
+      "serverUrl": "${RANCHER_MCP_URL}",
+      "headers": {
+        "R_url": "${RANCHER_R_URL}",
+        "R_token": "${RANCHER_R_TOKEN}"
+      },
+      "disabled": false
+    },
+    "codegraph": {
+      "command": "codegraph",
+      "args": ["serve", "--mcp"],
+      "disabled": false
+    }
+  }
+}

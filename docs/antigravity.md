@@ -233,3 +233,66 @@ AGY_SLOT=2 npm --prefix /tmp/dsh-sub run smoke -- --command "$PWD/bin/agy-acc" \
 ```
 
 注意：`agy-acc 2 acp --login` 才是登录入口；裸 `agy-acc 2 login` 等价于 `--slot-login`。
+
+## MCP：模板化，换槽位自动生成
+
+agy 只读 `$HOME/.gemini/config/mcp_config.json`，而每个槽位一个 HOME，所以「换槽位」会换掉整份
+MCP 配置。gacc 用一个模板解决：**模板是唯一的源，槽位里的文件是生成物**。
+
+| 路径 | 作用 | 是否提交 |
+|---|---|---|
+| `etc/agy-mcp.json` | 模板，支持 `{{SLOT}}` `{{HOME}}` `{{GACC_ROOT}}` 和 `${VAR}` | ✅ |
+| `etc/agy-mcp.env` | 上面 `${VAR}` 的取值（地址、token） | ❌ gitignore |
+| `etc/agy-acc.env` | 本地私有变量，如 `AGY_NO_PROXY_EXTRA=.savorcare.com` | ❌ gitignore |
+| `<槽位>/home/.gemini/config/mcp_config.json` | 生成物，每次 run/login/shell 前按模板覆盖 | — |
+
+```bash
+./bin/agy-acc mcp                       # 各槽位状态：已同步 / 待同步 / 渲染失败
+./bin/agy-acc mcp show 2                # 渲染结果（token 类字段默认打码）
+./bin/agy-acc mcp show 2 --reveal       # 明文
+./bin/agy-acc mcp diff 2                # 与槽位现有文件的差异（同样默认打码）
+./bin/agy-acc mcp sync 2 | all          # 手动同步；有 agy 在跑的槽位会跳过
+```
+
+自动同步发生在 run / login / shell 三条路径上，内容一致时不写文件；`AGY_MCP_SYNC=0` 关闭。
+同步失败时：槽位已有可用配置就沿用并告警，没有可用配置就拒绝启动（避免静默以「无 MCP」状态跑任务）。
+
+**模板拥有槽位文件**：手改槽位里的 `mcp_config.json`、或用 `agy mcp add`，都会在下次运行时被覆盖；
+覆盖前旧文件会备份成同目录的 `mcp_config.json.bak`，模板之外的 server 会在 stderr 单独告警。
+要长期加 server 就改模板。
+
+字段形状（`agy 1.5.25` 实测，`agy mcp add` 写出的就是这两种）：
+
+```json
+{"mcpServers": {"name": {"serverUrl": "https://…", "headers": {"K": "V"}, "disabled": false}}}
+{"mcpServers": {"name": {"command": "codegraph", "args": ["serve", "--mcp"], "disabled": false}}}
+```
+
+`agy mcp add` 没有 `timeoutSeconds` / `tools.eager` 这类字段，模板里也不要写。
+
+### 代理：内网 MCP 要直连，模型流量走 relay
+
+`agy` 是 Go 程序，`net/http` 的 `ProxyFromEnvironment`：
+
+- `socks5h` 不认，只认 `socks5`（DNS 在本地解析）；
+- `NO_PROXY` 在 **DNS 解析之前**按 URL 里的 host 字面量匹配：域名/后缀匹配主机名，网段只匹配
+  直接写 IP 的 URL，域名解析到 10.x **不会**因此绕过代理；
+- 前导点 `.example.com` 只匹配子域，不匹配裸域。
+
+所以默认值同时给了 loopback、私有网段和内部后缀，公司域放在 `etc/agy-acc.env`：
+
+```bash
+# etc/agy-acc.env（gitignore）
+AGY_NO_PROXY_EXTRA=.savorcare.com
+```
+
+用 `AGY_NO_PROXY` 整体替换，`AGY_NO_PROXY_EXTRA` 追加。实测结果：`*.savorcare.com` 直连、
+`api.ipify.org` 与 Google 端点仍走 relay 出口。
+
+### 槽位串行锁
+
+同一槽位同一时间只允许一个 `agy`：`bin/agy-acc <槽位> ...` 与 `login` 都走 `flock`，排队上限
+`AGY_SLOT_LOCK_WAIT`（默认 300 秒），超时直接报错而不是无限等。`AGY_SLOT_LOCK=0` 关闭。
+
+锁用 `flock -o`（运行命令前关掉锁 fd），因此 `agy` 及其拉起的 MCP/工具子进程不会继承锁 fd；
+否则残留的孙进程会让锁永远不释放。并发委派多个槽位互不影响。
