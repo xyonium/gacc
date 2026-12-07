@@ -7,7 +7,7 @@ Firefox 不支持 SOCKS5 认证（libxul 里没有 network.proxy.socks_username 
 
 用法：
   ./bin/socks-relay.py --listen 127.0.0.1:21001 \\
-      --upstream istoreos.lan:18805 --user u --pass p [--pidfile path]
+      --upstream proxy.example.com:1080 --user u --pass p [--pidfile path]
 
 只依赖 python3 标准库。
 """

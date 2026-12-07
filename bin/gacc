@@ -35,10 +35,19 @@ proxyfile_of(){ printf '%s/proxy.conf'  "$(prof_of "$1")"; }
 
 # 打印代理时隐藏密码（避免 gacc list/doctor 把明文密码打到终端）
 
+# 这条代理要不要走本地中继：只有「带凭据的 socks5」才需要。
+# http/https 由 Firefox 自己弹认证框，socks4 没有认证机制，直连/免认证都不用。
+needs_relay() {  # $1=proxy spec
+  local s="${1:-}" sch
+  [[ "$s" == *@* ]] || return 1
+  sch="${s%%://*}"
+  [[ "$sch" == socks5 || "$sch" == socks5h ]]
+}
+
 # 打印中继状态（带凭据的代理才有中继）
 relay_status_line() {
   local acc="$1" rp
-  [[ "$(cat "$(proxyfile_of "$acc")" 2>/dev/null)" == *@* ]] || return 0
+  needs_relay "$(cat "$(proxyfile_of "$acc")" 2>/dev/null)" || return 0
   rp="$(cat "$ROOT/runtime/acc$(printf '%02d' "$acc")/relay.port" 2>/dev/null || true)"
   if [[ -n "$rp" ]] && port_listening "$rp"; then
     echo "  中继    : 127.0.0.1:$rp ✅（Firefox 连这里，中继带认证连上游）"
@@ -59,6 +68,17 @@ mask_spec() {
 }
 persona_of()  { printf '%s/persona.conf' "$(prof_of "$1")"; }
 
+# 走代理的 curl：代理放进环境变量，不用 --proxy。
+# `curl --proxy socks5://user:pass@host` 会把密码留在 /proc/<pid>/cmdline 里，
+# 同机任何用户都能看到（之前 --doctor / --sync-tz 就是这么泄的）。
+# 先 unset 掉可能继承的代理变量，保证用的是这一条。
+curl_via_proxy() {  # $1=spec（可带凭据）  其余=curl 参数
+  local spec="$1"; shift
+  local p="${spec/socks5:/socks5h:}"
+  env -u ALL_PROXY -u all_proxy -u HTTP_PROXY -u http_proxy \
+      -u HTTPS_PROXY -u https_proxy \
+      ALL_PROXY="$p" all_proxy="$p" curl "$@"
+}
 # 精确匹配某个 profile 的进程：路径后面必须紧跟空格或行尾，
 # 否则 acc01 会命中 acc010（10 号账户）的进程，--stop 就会杀错人。
 # 用 ps + 字面匹配而不是 pgrep 的正则：路径里含空格、括号、加号时，
@@ -226,23 +246,29 @@ relay_pid_is_ours() {  # $1=pidfile
 # Firefox 不支持 SOCKS5 认证（libxul 里没有 network.proxy.socks_username），
 # 所以带用户名/密码的代理要先在本地起一个免认证中继，Firefox 连中继。
 ensure_relay() {  # $1=acc；成功返回 0（relay.port 已写）
-  local acc="$1" prof spec rest creds hp u pw port rt pidf rlog scheme hash cur i
+  local acc="$1" prof spec rest creds hp u pw port rt pidf rlog hash cur i
   prof="$(prof_of "$acc")"
   spec="$(cat "$prof/proxy.conf" 2>/dev/null || echo direct)"
-  [[ "$spec" == direct ]] && return 0
-  scheme="${spec%%://*}"
-  # Firefox 只支持无认证 SOCKS5；http/https 会弹认证框，socks4 没有认证机制
-  case "$scheme" in
-    socks5|socks5h) ;;
-    *) return 0 ;;
-  esac
-  [[ "$spec" == *@* ]] || return 0        # 没有凭据就不用中继
-
-  rest="${spec#*://}"; creds="${rest%@*}"; hp="${rest##*@}"
-  u="${creds%%:*}"; pw="${creds#*:}"
   port="$(relay_port_of "$acc")"
   rt="$ROOT/runtime/acc$(printf '%02d' "$acc")"
   pidf="$rt/relay.pid"; rlog="$rt/relay.log"
+
+  # 直连 / 不需要中继的代理（免认证 socks5、http、socks4）：
+  # 顺手清掉可能残留的中继和 relay.port。不清的话，relay.port 会一直骗着
+  # agy-acc（它按这个端口给 Antigravity 设 ALL_PROXY），表现为「槽位没网」。
+  if ! needs_relay "$spec"; then
+    if [[ -f "$pidf" || -f "$rt/relay.port" ]]; then
+      echo "! 账户 $acc 已不需要中继，清理残留中继" >&2
+      kill_relay "$acc"
+      if [[ -n "$(pids_of_profile "$prof" | head -1)" ]]; then
+        echo "  ⚠ 该账户浏览器还在跑，仍指向旧中继 —— 重启浏览器后新配置才生效" >&2
+      fi
+    fi
+    return 0
+  fi
+
+  rest="${spec#*://}"; creds="${rest%@*}"; hp="${rest##*@}"
+  u="${creds%%:*}"; pw="${creds#*:}"
   mkdir -p "$rt"
   hash="$(printf '%s' "$spec" | sha256sum | cut -d' ' -f1)"
 
@@ -262,10 +288,11 @@ ensure_relay() {  # $1=acc；成功返回 0（relay.port 已写）
 
   command -v python3 >/dev/null 2>&1 || { echo "! 需要 python3 才能为中继认证代理" >&2; return 1; }
   printf '%s' "$hash" > "$rt/relay.spec"; chmod 600 "$rt/relay.spec" 2>/dev/null || true
-  # 凭据用环境变量传给中继：命令行参数在 /proc/PID/cmdline 里对全机可读
-  setsid --fork nohup env SOCKS_RELAY_USER="$u" SOCKS_RELAY_PASS="$pw" \
-    python3 "$ROOT/bin/socks-relay.py" --listen "127.0.0.1:$port" --upstream "$hp" \
-    --pidfile "$pidf" >"$rlog" 2>&1 </dev/null
+  # 凭据只走环境变量：argv 在 /proc/PID/cmdline 里对全机可读，
+  # 连 `env USER=.. PASS=.. python3` 这种写法也会在 exec 之前短暂暴露密码。
+  export SOCKS_RELAY_USER="$u" SOCKS_RELAY_PASS="$pw"
+  setsid --fork nohup python3 "$ROOT/bin/socks-relay.py" --listen "127.0.0.1:$port" \
+    --upstream "$hp" --pidfile "$pidf" >"$rlog" 2>&1 </dev/null
 
   local ok=0
   for ((i=0; i<50; i++)); do
@@ -448,16 +475,16 @@ cmd_sync_tz() {
   if [[ "$spec" == direct ]]; then
     info="$(curl -sS -m 12 https://ipinfo.io/json 2>/dev/null || true)"
   else
-    info="$(curl -sS -m 15 --proxy "${spec/socks5:/socks5h:}" https://ipinfo.io/json 2>/dev/null || true)"
+    info="$(curl_via_proxy "$spec" -sS -m 15 https://ipinfo.io/json 2>/dev/null || true)"
   fi
   tz="$(printf '%s' "$info" | grep -o '"timezone" *: *"[^"]*"' | cut -d'"' -f4)"
   local ip; ip="$(printf '%s' "$info" | grep -o '"ip" *: *"[^"]*"' | cut -d'"' -f4)"
   if [[ -z "$tz" ]]; then
-    echo "✘ 查不到出口信息（代理 $spec 不通？）" >&2
+    echo "✘ 查不到出口信息（代理 $(mask_spec "$spec") 不通？）" >&2
     return 1
   fi
   local old_tz; old_tz="$(awk -F= '/^tz=/{print $2}' "$PROF/persona.conf")"
-  echo "  出口 IP : ${ip:-?}（$spec）"
+  echo "  出口 IP : ${ip:-?}（$(mask_spec "$spec")）"
   echo "  所在时区: $tz"
   echo "  当前人设: $old_tz"
   if [[ "$old_tz" == "$tz" ]]; then
@@ -498,8 +525,8 @@ cmd_doctor() {  # $1=account
   if [[ "$spec" != "direct" ]]; then
     rest="${spec#*://}"; host="${rest%:*}"; port="${rest##*:}"
     printf '  连通性  : '
-    curl -sS -m 8 -o /dev/null -w "HTTP %{http_code} (%{time_total}s)\n" \
-         --proxy "$spec" https://www.gstatic.com/generate_204 2>&1 || true
+    curl_via_proxy "$spec" -sS -m 8 -o /dev/null -w "HTTP %{http_code} (%{time_total}s)\n" \
+         https://www.gstatic.com/generate_204 2>&1 || true
   fi
   load_persona "$acc"
   printf '  人设    : TZ=%s  语言=%s  核心=%s  DPR=%s\n' "$P_TZ" "$P_ACCEPT" "$P_CORES" "$P_DPR"
@@ -511,7 +538,7 @@ cmd_doctor() {  # $1=account
     if [[ "$spec" == direct ]]; then
       dip+="$(curl -sS -m 10 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
     else
-      dip+="$(curl -sS -m 12 --proxy "${spec/socks5:/socks5h:}" https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
+      dip+="$(curl_via_proxy "$spec" -sS -m 12 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
     fi
   done
   duniq="$(printf '%s' "$dip" | grep . | sort -u | paste -sd' ' || true)"
@@ -703,8 +730,8 @@ if (( RELAY_ONLY )); then
   spec="$(cat "$(proxyfile_of "$ACC")" 2>/dev/null || echo direct)"
   if [[ "$spec" == direct || -z "$spec" ]]; then
     echo "acc$(printf '%02d' "$ACC") 直连，无需中继"
-  elif [[ "$spec" != *@* ]]; then
-    echo "acc$(printf '%02d' "$ACC") 代理免认证，无需中继（Firefox 直接连上游）"
+  elif ! needs_relay "$spec"; then
+    echo "acc$(printf '%02d' "$ACC") 这条代理不用本地中继（$(mask_spec "$spec")）"
   else
     rp="$(cat "$ROOT/runtime/acc$(printf '%02d' "$ACC")/relay.port" 2>/dev/null || true)"
     echo "✔ acc$(printf '%02d' "$ACC") 中继就绪：127.0.0.1:$rp → $(mask_spec "$spec")"
@@ -712,7 +739,9 @@ if (( RELAY_ONLY )); then
   exit 0
 fi
 
-if (( ! PURGE && ! SYNC_TZ && ! SHOWFP && ! DOCTOR && ! RENDER_ONLY )) || [[ -n "$SET_PROXY" ]]; then
+# --set-proxy 走后面的专用分支：先写新配置再起中继。
+# 放在这里会按「旧」代理去 ensure_relay —— 旧中继坏了就永远改不成 direct，自救都救不了。
+if (( ! PURGE && ! SYNC_TZ && ! SHOWFP && ! DOCTOR && ! RENDER_ONLY )) && [[ -z "$SET_PROXY" ]]; then
   ensure_relay "$ACC" || die "认证代理的中继没起来，先修好它再启动（上面有日志路径）"
   prepare_profile "$ACC" >/dev/null
   ensure_no_policies
