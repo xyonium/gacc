@@ -74,8 +74,9 @@ printf '%s\n' "部署目标：$DIR"
 
 # 两个部署同时跑会互相搬走 firefox/、覆盖 .part 和 SHA256SUMS
 command -v flock >/dev/null 2>&1 || die "需要 flock（util-linux）"
-exec 8>"$DIR/.deploy.lock"
-flock -n 8 || die "另一个部署进程正在操作 $DIR（锁：$DIR/.deploy.lock）"
+# 和 update-firefox.sh 用同一把锁：两者都会替换 firefox/，不能只互斥同类进程
+exec 8>"$DIR/.ff-update.lock"
+flock -n 8 || die "另一个部署或升级进程正在操作 $DIR（锁：$DIR/.ff-update.lock）"
 
 # ---------------------------------------------------------------- 1. 预检
 step "环境预检"
