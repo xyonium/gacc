@@ -62,7 +62,10 @@ SCHEME="${GACC_PROXY_SCHEME:-socks5}"
 NO_PROXY_DEFAULT="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10,.local,.internal,.lan,.svc"
 NO_PROXY_EXTRA="${AGY_NO_PROXY_EXTRA:-}"      # 追加项，逗号分隔（公司域写这里，不进公开仓库）
 NO_PROXY_VALUE="${AGY_NO_PROXY:-$NO_PROXY_DEFAULT}"
-if [[ -n "$NO_PROXY_EXTRA" ]]; then NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_EXTRA"; fi
+# 显式 AGY_NO_PROXY = 整体替换，不再追加 EXTRA（文档如此，否则「替换」是假的）
+if [[ -z "${AGY_NO_PROXY:-}" && -n "$NO_PROXY_EXTRA" ]]; then
+  NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_EXTRA"
+fi
 GACC_ACC=""
 MODE=run
 
@@ -381,6 +384,7 @@ PY
 mcp_state() {  # $1=槽位名 -> 一行状态
   local slot="$1" target rendered
   target="$(mcp_target "$slot")"
+  [[ "${AGY_MCP_SYNC:-1}" == "0" ]] && { echo "同步已禁用（AGY_MCP_SYNC=0）"; return 0; }
   [[ -f "$MCP_TEMPLATE" ]] || { echo "无模板"; return 0; }
   if ! rendered="$(mcp_render "$slot" 0 2>/dev/null)"; then
     echo "渲染失败（看：$0 mcp show $slot）"
