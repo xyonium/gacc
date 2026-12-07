@@ -23,6 +23,7 @@
 #    ./bin/agy-acc mcp show 2 --reveal 看渲染结果（默认把 token 类字段打码）
 #
 #  环境变量：AGY_SLOT_LOCK=0 关槽位串行锁；AGY_SLOT_LOCK_WAIT=300 排队上限秒数；
+#            AGY_SLOT_LOCK_PER_SLOT=1 每槽位并发数（>1 会更快耗额度，慎用）；
 #            AGY_NO_PROXY / AGY_NO_PROXY_EXTRA 调整直连名单（默认含私有网段）；
 #            AGY_MCP_SYNC=0 关 MCP 自动同步；AGY_MCP_TEMPLATE / AGY_MCP_ENV 换模板与密钥文件。
 #  本地配置：etc/agy-acc.env（gitignore）里的 KEY=VALUE 会自动导出，用于公司域等私有值。
@@ -215,6 +216,7 @@ cmd_check() {  # $1=槽位名
     || say "MCP 配置   : 无（可放工作区 .agents/mcp_config.json）"
   say "MCP 同步   : $(mcp_state "$name")"
   say "锁         : $([[ -e "$d/.agy.lock" ]] && echo "有 .agy.lock（排队 ${AGY_SLOT_LOCK_WAIT:-300}s 上限）" || echo '未使用')"
+  say "并发上限   : ${AGY_SLOT_LOCK_PER_SLOT:-1} 个 agy / 槽位"
   say "NO_PROXY   : $NO_PROXY_VALUE"
   if [[ -z "$port" ]]; then
     warn "没有出口端口，agy 会走本机直连——账号与会话 IP 就对不上了"
@@ -438,7 +440,13 @@ sync_mcp() {  # $1=槽位名；0=已就绪 1=失败 2=跳过（有 agy 在跑）
   target="$(mcp_target "$slot")"
 
   # 运行中的 agy 已经读过配置，改写只会在下次生效，还可能让正在跑的进程困惑
-  if [[ -e "$d/.agy.lock" ]] && ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
+  local per="${AGY_SLOT_LOCK_PER_SLOT:-1}" li lf busy=0
+  [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=1
+  for ((li = 1; li <= per; li++)); do
+    if [[ $li -eq 1 ]]; then lf="$d/.agy.lock"; else lf="$d/.agy.lock.$li"; fi
+    if [[ -e "$lf" ]] && ! flock -o -n "$lf" true 2>/dev/null; then busy=1; break; fi
+  done
+  if [[ $busy -eq 1 ]]; then
     info "槽位 $slot 正在运行 agy，跳过本次 MCP 同步"
     return 2
   fi
@@ -628,13 +636,27 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
     case "${1:-}" in
       usage | models | --version | -V) lock_wait="${AGY_SLOT_LOCK_WAIT_META:-5}" ;;
     esac
-    if ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
-      info "槽位 $name 已有 agy 在运行，排队最多 ${lock_wait}s（AGY_SLOT_LOCK=0 可关）"
-      if ! flock -o -w "$lock_wait" "$d/.agy.lock" true 2>/dev/null; then
-        die "槽位 $name 忙（有 agent 在跑）；只读查询最多等 ${lock_wait}s，可等它结束或 AGY_SLOT_LOCK=0"
+    # 每槽位并发数（默认 1）。设成 2~3 可以让同一账号同时跑多个 agy，
+    # 代价是更快的额度消耗，以及多个进程共享 backend 时 MCP/目录配置可能互相覆盖。
+    local per="${AGY_SLOT_LOCK_PER_SLOT:-1}" li lockf=""
+    [[ "$per" =~ ^[1-9][0-9]*$ ]] || per=1
+    for ((li = 1; li <= per; li++)); do
+      if [[ $li -eq 1 ]]; then
+        lockf="$d/.agy.lock"
+      else
+        lockf="$d/.agy.lock.$li"
+      fi
+      if flock -o -n "$lockf" true 2>/dev/null; then break; fi
+      lockf=""
+    done
+    if [[ -z "$lockf" ]]; then
+      info "槽位 $name 已有 ${per} 个 agy 在跑，排队最多 ${lock_wait}s（AGY_SLOT_LOCK_PER_SLOT 可调）"
+      lockf="$d/.agy.lock"
+      if ! flock -o -w "$lock_wait" "$lockf" true 2>/dev/null; then
+        die "槽位 $name 忙（${per} 并发已满）；等它结束，或调 AGY_SLOT_LOCK_PER_SLOT / 换槽位"
       fi
     fi
-    exec flock -o -w "$lock_wait" "$d/.agy.lock" env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
+    exec flock -o -w "$lock_wait" "$lockf" env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
   fi
   exec env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
 }
