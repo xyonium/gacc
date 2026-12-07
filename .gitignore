@@ -23,3 +23,6 @@ firefox.broken.*/
 etc/agy-mcp.env
 etc/agy-mcp.json
 etc/agy-acc.env
+# Python 字节码（本地跑 py_compile / import 会产生；不该进仓库）
+__pycache__/
+*.pyc
