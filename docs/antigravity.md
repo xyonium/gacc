@@ -243,7 +243,7 @@ MCP 配置。gacc 用一个模板解决：**模板是唯一的源，槽位里的
 |---|---|---|
 | `etc/agy-mcp.json` | 模板，支持 `{{SLOT}}` `{{HOME}}` `{{GACC_ROOT}}` 和 `${VAR}` | ✅ |
 | `etc/agy-mcp.env` | 上面 `${VAR}` 的取值（地址、token） | ❌ gitignore |
-| `etc/agy-acc.env` | 本地私有变量，如 `AGY_NO_PROXY_EXTRA=.savorcare.com` | ❌ gitignore |
+| `etc/agy-acc.env` | 本地私有变量，如 `AGY_NO_PROXY_EXTRA=.example.com` | ❌ gitignore |
 | `<槽位>/home/.gemini/config/mcp_config.json` | 生成物，每次 run/login/shell 前按模板覆盖 | — |
 
 ```bash
@@ -283,10 +283,10 @@ MCP 配置。gacc 用一个模板解决：**模板是唯一的源，槽位里的
 
 ```bash
 # etc/agy-acc.env（gitignore）
-AGY_NO_PROXY_EXTRA=.savorcare.com
+AGY_NO_PROXY_EXTRA=.example.com
 ```
 
-用 `AGY_NO_PROXY` 整体替换，`AGY_NO_PROXY_EXTRA` 追加。实测结果：`*.savorcare.com` 直连、
+用 `AGY_NO_PROXY` 整体替换，`AGY_NO_PROXY_EXTRA` 追加。实测结果：`*.example.com` 直连、
 `api.ipify.org` 与 Google 端点仍走 relay 出口。
 
 ### 槽位串行锁

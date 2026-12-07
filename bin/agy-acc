@@ -53,9 +53,9 @@ if [[ -f "$LOCAL_ENV" ]]; then
 fi
 # agy 是 Go 程序，net/http 的 ProxyFromEnvironment 只认 socks5，不认 socks5h
 SCHEME="${GACC_PROXY_SCHEME:-socks5}"
-# MCP 的 savorcare 内网域名走 relay 出口不可达，必须直连：Go 的 net/http 认 NO_PROXY 后缀匹配。
+# MCP 的 公司内网域名走 relay 出口不可达，必须直连：Go 的 net/http 认 NO_PROXY 后缀匹配。
 # Go 的 NO_PROXY 在 DNS 解析前按 URL 里的 host 字面量匹配：
-#   - 域名/后缀（.savorcare.com）匹配主机名，子域一并覆盖
+#   - 域名/后缀（.example.com）匹配主机名，子域一并覆盖
 #   - 网段（10.0.0.0/8）只匹配 URL 里直接写 IP 的情况
 #   - 域名解析到私有 IP 不会因为网段规则而绕过代理，所以两类都要给
 NO_PROXY_DEFAULT="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10,.local,.internal,.lan,.svc"
