@@ -115,8 +115,11 @@ PSEOF
 if (( ROLLBACK )); then
   [[ -d "$PREV" ]] || die "没有 $PREV，无版本可回滚"
   running && die "还有浏览器在运行，先全部关掉"
-  mv "$DIR" "$DIR.broken.$(date +%s)"
-  mv "$PREV" "$DIR"
+  # $DIR 可能被上次中断的升级留成「不存在」或「只解压了一半」，两种情况都要能回滚
+  if [[ -d "$DIR" ]]; then
+    mv "$DIR" "$DIR.broken.$(date +%s)" || die "无法移走当前 $DIR"
+  fi
+  mv "$PREV" "$DIR" || die "回滚失败：$PREV 还在，可手工 mv 回去"
   ok "已回滚到 $(cur_version "$DIR")"
   exit 0
 fi
@@ -176,7 +179,27 @@ fi
 # ---------------------------------------------------------------- 下载 + 校验
 URL="${BASE_URL}/${VERSION}/linux-x86_64/${LANG_}/firefox-${VERSION}.tar.xz"
 SUMS="${BASE_URL}/${VERSION}/SHA256SUMS"
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+
+# 同一时间只允许一个升级进程：两个并发升级会互相搬走 $DIR
+command -v flock >/dev/null 2>&1 || die "需要 flock（util-linux）"
+LOCK="$ROOT/.ff-update.lock"
+exec 9>"$LOCK"
+flock -n 9 || die "另一个升级进程正在跑（锁：$LOCK）"
+
+# 暂存目录必须和 $DIR 同一文件系统，否则 mv 是「复制 + 删除」，中断就半截
+TMP="$(mktemp -d "$ROOT/.ff-update.XXXXXX")" || die "建暂存目录失败（$ROOT 可写？）"
+
+# 替换期间被打断就还原：$DIR 已被移走、新目录还没就位时，把 $PREV 移回来
+SWAP=0
+restore_ff() {
+  if (( SWAP )); then
+    [[ -d "$DIR" ]] && rm -rf "$DIR"
+    [[ -d "$PREV" ]] && mv "$PREV" "$DIR"
+    SWAP=0
+  fi
+  [[ -n "${TMP:-}" && -d "$TMP" ]] && rm -rf "$TMP"
+}
+trap restore_ff EXIT INT TERM
 
 say "下载"
 ok "$URL"
@@ -195,16 +218,28 @@ else
   curl -fsS -m 30 -o "$TMP/SHA256SUMS" "$SUMS" || die "取不到 SHA256SUMS"
 fi
 REL="linux-x86_64/${LANG_}/firefox-${VERSION}.tar.xz"
-WANT="$(awk -v rel="$REL" 'index($0, rel){print $1; exit}' "$TMP/SHA256SUMS")"
+# 精确匹配第二列（子串匹配会被别的条目/同前缀文件命中）
+WANT="$(awk -v rel="$REL" '$2 == rel {print $1; exit}' "$TMP/SHA256SUMS")"
 [[ -n "$WANT" ]] || die "SHA256SUMS 里找不到 $REL"
+[[ "$WANT" =~ ^[0-9a-fA-F]{64}$ ]] || die "SHA256SUMS 里的哈希格式异常：$WANT"
 GOT="$(sha256sum "$TMP/firefox.tar.xz" | cut -d' ' -f1)"
 [[ "$GOT" == "$WANT" ]] || die "SHA256 不匹配！期望 $WANT，实际 $GOT"
 ok "匹配（${GOT:0:16}…）"
 
 say "解压并验证版本"
-tar xJf "$TMP/firefox.tar.xz" -C "$TMP"
-[[ -x "$TMP/firefox/firefox" ]] || die "解压后没有 firefox 可执行文件"
-NEWVER="$(cur_version "$TMP/firefox")"
+bad="$(tar -tvf "$TMP/firefox.tar.xz" 2>/dev/null | awk '{t=substr($0,1,1); if (t!="d" && t!="-" && t!="l") { print "不允许的成员类型：" t " " $0; exit }}')" \
+  || die "读取压缩包目录失败（文件损坏？）"
+[[ -z "$bad" ]] || die "压缩包安全预检失败：$bad"
+bad="$(tar -tf "$TMP/firefox.tar.xz" 2>/dev/null | awk '{p=$0; sub(/^\.\//,"",p); if (p ~ /^\// || p ~ /(^|\/)\.\.($|\/)/) { print "危险路径：" p; exit }}')" \
+  || die "读取压缩包成员失败"
+[[ -z "$bad" ]] || die "压缩包安全预检失败：$bad"
+
+mkdir -p "$TMP/x"
+tar --no-same-owner --no-same-permissions -xf "$TMP/firefox.tar.xz" -C "$TMP/x"
+[[ -f "$TMP/x/firefox/firefox" && ! -L "$TMP/x/firefox/firefox" ]] \
+  || die "解压后 firefox 缺失或不是普通文件"
+[[ -x "$TMP/x/firefox/firefox" ]] || die "解压后 firefox 不可执行"
+NEWVER="$(cur_version "$TMP/x/firefox")"
 [[ "$NEWVER" == "$VERSION" ]] || die "解压出来的版本是 $NEWVER，与目标 $VERSION 不符"
 ok "新目录版本 $NEWVER"
 
@@ -215,12 +250,17 @@ fi
 
 # ---------------------------------------------------------------- 替换
 say "替换目录"
-[[ -d "$PREV" ]] && rm -rf "$PREV"
-mv "$DIR" "$PREV"
-if ! mv "$TMP/firefox" "$DIR"; then
-  mv "$PREV" "$DIR"
-  die "替换失败，已还原"
+# 下载/解压这段时间里可能有人刚开浏览器：替换前再查一次，旧目录绝不动
+if running; then
+  die "下载期间又有浏览器启动了，先全部关掉再重试（旧目录未改动）"
 fi
+[[ -d "$PREV" ]] && rm -rf "$PREV"
+mv -T "$DIR" "$PREV" || die "移走旧目录失败（旧目录还在，未替换）"
+SWAP=1
+mv -T "$TMP/x/firefox" "$DIR" || die "替换失败（退出时会把旧目录移回）"
+SWAP=0
+trap - EXIT INT TERM
+rm -rf "$TMP"; TMP=""
 ok "已升级：$CUR → $(cur_version "$DIR")"
 echo "    旧版本保留在 $(basename "$PREV")/，可 --rollback 回滚"
 echo "    下一步：./bin/gacc <n> 启动（profile 与登录态不受影响）"

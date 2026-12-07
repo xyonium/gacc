@@ -29,3 +29,10 @@ __pycache__/
 # 文档里建议的登录态备份（含 cookies/登录数据，绝对不能提交）
 backup*.tgz
 backup*.tar.gz
+
+# 升级/部署的临时目录与锁（放仓库里是为了和 firefox/ 同一文件系统）
+.ff-update.lock
+.ff-update.*/
+.firefox.stage.*/
+.firefox.old.*/
+.deploy.lock

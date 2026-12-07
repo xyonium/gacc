@@ -33,6 +33,13 @@ cd gacc-install && ./bin/gacc 1      # launch account 1
 any missing shared libraries without root, writes the config, creates accounts and runs a
 render smoke test. It never touches the Firefox already installed on your system.
 
+Verification is **fail-closed**: no `SHA256SUMS` or a hash mismatch means no install.
+Mirrors without `SHA256SUMS` have two non-degrading options — `--sha256 <64-hex>` (you have
+the official hash) or `--sums-url <official SHA256SUMS>`; only then does
+`--allow-unverified` exist as an explicit opt-out (and it still refuses a hash mismatch).
+Extraction happens in a staging directory inside the target, member paths are checked before
+the swap, a failed install keeps the old directory, and a `flock` keeps two deploys apart.
+
 **Requirements:** `bash 4+`, `curl`, `tar`, `awk`, `sed`, plus `dpkg` on Debian/Ubuntu
 (used to unpack missing `.so` files — no root needed). WSL2 needs WSLg (`DISPLAY` set) to show windows; over plain SSH you can install but not
 run it. Recommended: `sudo apt install xclip` so links land on the clipboard when the

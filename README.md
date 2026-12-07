@@ -31,6 +31,12 @@ cd gacc-install && ./bin/gacc 1      # 启动第 1 个账户
 `deploy-gacc.sh` 会下载便携版 Firefox、校验 SHA256、补缺失的 `.so`（不需要 root）、
 写配置、建账户，最后跑一次渲染自检。**不碰系统里已有的 Firefox。**
 
+校验是**默认拒绝**的：拿不到 Mozilla 的 `SHA256SUMS`、或哈希对不上，就不装。
+镜像站没提供 sums 时有两条不降级的路：`--sha256 <64位hex>`（你手上有官方哈希）或
+`--sums-url <官方 SHA256SUMS 地址>`；都没有才用 `--allow-unverified` 显式降级
+（**哈希不匹配时它也不放行**）。解压在目标目录内的暂存目录里完成、校验成员路径后才替换，
+失败会保留原目录；同一时间只允许一个部署进程（`flock`）。
+
 **前置条件**：`bash 4+`、`curl`、`tar`、`awk`、`sed`；Debian/Ubuntu 系还要 `dpkg`
 （用来解包缺失的 `.so`，不需要 root）。WSL2 需要 WSLg（`DISPLAY` 非空）才有窗口，纯 SSH 环境只能装、不能用。
 另推荐 `sudo apt install xclip`：实例已在运行时，`gacc` 会把链接放进剪贴板（可选，不装也能用）。

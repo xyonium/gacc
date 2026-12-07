@@ -9,6 +9,9 @@
 #     bash deploy-gacc.sh --dir ~/gacc --accounts 5 --base-port 1081
 #     bash deploy-gacc.sh --proxy-mode direct      # 全部直连（没有代理时用这个）
 #     bash deploy-gacc.sh --force                  # 重新下载 Firefox
+#     bash deploy-gacc.sh --sha256 <64位hex>        # 镜像没有 SHA256SUMS，但你手上有官方哈希
+#     bash deploy-gacc.sh --sums-url <官方 SHA256SUMS 地址>   # 镜像没有 sums，用官方的校验它
+#     bash deploy-gacc.sh --allow-unverified        # 完全跳过校验（最后手段，不建议）
 #
 #  做完之后：
 #     cd gaccounts && ./bin/gacc 1
@@ -23,6 +26,9 @@ PROXY_MODE="auto"          # auto | direct | socks5 | http
 LANG_CODE="zh-CN"
 FF_URL="${FF_URL:-}"
 FORCE=0
+ALLOW_UNVERIFIED=0
+EXPECT_SHA256=""          # --sha256：直接给可信哈希（不降级）
+SUMS_URL=""                # --sums-url：另取一份 SHA256SUMS
 SKIP_SMOKE=0
 NO_SHORTCUTS=0
 ASK_XCLIP=0
@@ -50,6 +56,9 @@ while [[ $# -gt 0 ]]; do
     --with-xclip)   ASK_XCLIP=1; shift ;;
     --no-xclip)     SKIP_XCLIP=1; shift ;;
     --force)        FORCE=1; shift ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
+    --sha256)       EXPECT_SHA256="${2:?--sha256 后面要跟 64 位十六进制}"; shift 2 ;;
+    --sums-url)     SUMS_URL="${2:?--sums-url 后面要跟地址}"; shift 2 ;;
     -h|--help)      usage ;;
     *) die "不认识的参数：$1（--help 看用法）" ;;
   esac
@@ -63,10 +72,15 @@ mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
 printf '%s\n' "部署目标：$DIR"
 
+# 两个部署同时跑会互相搬走 firefox/、覆盖 .part 和 SHA256SUMS
+command -v flock >/dev/null 2>&1 || die "需要 flock（util-linux）"
+exec 8>"$DIR/.deploy.lock"
+flock -n 8 || die "另一个部署进程正在操作 $DIR（锁：$DIR/.deploy.lock）"
+
 # ---------------------------------------------------------------- 1. 预检
 step "环境预检"
 
-for t in curl tar awk sed find dpkg grep; do
+for t in curl tar xz awk sed find dpkg grep mktemp sha256sum realpath; do
   command -v "$t" >/dev/null 2>&1 || die "缺少命令 $t"
 done
 ok "基础命令齐全"
@@ -110,43 +124,101 @@ resolve_url() {
   curl -fsSIL -m 40 -o /dev/null -w '%{url_effective}' "$u" 2>/dev/null || true
 }
 
-# 用 Mozilla 官方的 SHA256SUMS 校验下载物。拿不到就告警放行（镜像站可能不提供），
-# 能拿到但哈希不符则直接中止——宁可装不上，也不装一个被替换过的浏览器。
-verify_tarball() {
-  local url="$1" file="$2" base sums want got
-  command -v sha256sum >/dev/null 2>&1 || { warn "系统没有 sha256sum，跳过校验"; return 0; }
-  [[ -f "$file" ]] || return 0
-  base="${url%/linux-x86_64/*}"
-  sums="$DIR/download/SHA256SUMS"
-  if ! curl -fsSL -m 60 -o "$sums" "$base/SHA256SUMS" 2>/dev/null; then
-    warn "拿不到 $base/SHA256SUMS，跳过校验（建议手动核对）"
-    return 0
-  fi
-  # 必须按「相对路径」匹配，不能只看文件名：SHA256SUMS 里
-  # linux-x86_64/en-US/firefox-X.tar.xz 和 linux-x86_64/zh-CN/firefox-X.tar.xz
-  # 同名但哈希不同，按 basename 匹配会取到别的语言包。
-  rel="$(printf '%s' "$url" | sed -E 's#^.*/releases/[^/]+/##')"
-  # 自定义 --ff-url（镜像/自建源）可能不含 /releases/<ver>/ 结构，此时 rel 会等于整条 URL
-  [[ "$rel" == *"/"* && "$rel" != *"://"* ]] || rel=""
-  want=""
-  [[ -n "$rel" ]] && want="$(awk -v r="$rel" '$2 == r {print $1; exit}' "$sums")"
-  if [[ -z "$want" ]]; then
-    # 镜像站布局可能不同：退回到 basename，但要求唯一命中，否则不放行
-    local cand
-    cand="$(awk -v b="$(basename "$file")" 'substr($2, length($2)-length(b)+1) == b {print $1}' "$sums" | sort -u)"
-    if [[ -n "$cand" && "$(printf '%s\n' "$cand" | wc -l)" -eq 1 ]]; then
-      want="$cand"
+# 用 Mozilla 官方的 SHA256SUMS 校验下载物。
+# 默认「校验不了就不装」；--sha256 直接给可信哈希（不降级）；--allow-unverified 才是降级；
+# 哈希不匹配永远失败（--allow-unverified 也不会放行）。
+VERIFIED=0
+verify_tarball() {  # $1=url $2=file；成功 0，失败 1（原因已打印）
+  local url="$1" file="$2" clean base sums_src sums rel want got cand bn reason
+  bn="$(basename "$file")"; bn="${bn%.part}"
+  VERIFIED=0
+  [[ -f "$file" ]] || { warn "待校验的文件不存在：$file"; return 1; }
+  reason=""
+
+  if [[ -n "$EXPECT_SHA256" ]]; then
+    want="$EXPECT_SHA256"
+  else
+    if ! command -v sha256sum >/dev/null 2>&1; then
+      reason="系统没有 sha256sum"
     else
-      warn "SHA256SUMS 里无法唯一确定 $(basename "$file")，跳过校验"
-      return 0
+      clean="${url%%[?#]*}"
+      if [[ -n "$SUMS_URL" ]]; then
+        sums_src="$SUMS_URL"
+      elif [[ "$clean" == *"/linux-x86_64/"* ]]; then
+        base="${clean%/linux-x86_64/*}"
+        sums_src="$base/SHA256SUMS"
+      else
+        base="${clean%/*}"
+        sums_src="$base/SHA256SUMS"
+      fi
+      sums="$(mktemp "$DIR/download/.SHA256SUMS.XXXXXX" 2>/dev/null)" || sums=""
+      if [[ -z "$sums" ]]; then
+        reason="建临时文件失败（$DIR/download 可写？）"
+      elif ! curl -fsSL -m 60 -o "$sums" "$sums_src" 2>/dev/null; then
+        reason="拿不到 $sums_src"
+        rm -f "$sums"
+      else
+        # 必须先按「相对路径」精确匹配：同一版本上百个语言包文件名相同、hash 不同
+        rel=""
+        if [[ "$clean" =~ /releases/[^/]+/(.+)$ ]]; then
+          rel="${BASH_REMATCH[1]}"
+        elif [[ "$clean" =~ /(linux-x86_64/.+)$ ]]; then
+          rel="${BASH_REMATCH[1]}"
+        fi
+        want=""
+        if [[ -n "$rel" ]]; then
+          want="$(awk -v r="$rel" '{ sub(/\r$/,""); if ($1 !~ /^[0-9a-fA-F]{64}$/) next; q=$0; sub(/^[0-9a-fA-F]{64}[ \t]+\*?/,"",q); if (q==r) { print $1; exit } }' "$sums")"
+        fi
+        if [[ -z "$want" ]]; then
+          # 镜像布局不同：退回 basename，但必须唯一（不能靠 sort -u 掩盖多语言冲突）
+          cand="$(awk -v b="$bn" '{ sub(/\r$/,""); if ($1 !~ /^[0-9a-fA-F]{64}$/) next; q=$0; sub(/^[0-9a-fA-F]{64}[ \t]+\*?/,"",q); sub(/^\.\//,"",q); if (q==b || (length(q)>length(b) && substr(q,length(q)-length(b)) == "/" b)) print $1 }' "$sums" | sort -u)"
+          if [[ -n "$cand" && "$(printf '%s\n' "$cand" | wc -l)" -eq 1 ]]; then
+            want="$cand"
+          fi
+        fi
+        rm -f "$sums"
+        [[ -n "$want" ]] || reason="SHA256SUMS 里无法唯一确定 $bn"
+      fi
+    fi
+
+    # 拿不到校验信息时才允许降级；只要拿到了，就一定比
+    if [[ -z "${want:-}" ]]; then
+      if (( ALLOW_UNVERIFIED )); then
+        warn "【安全警告】$reason —— 按 --allow-unverified 跳过 SHA256 校验，将安装未校验的浏览器"
+        return 0
+      fi
+      warn "$reason。可用 --sha256 <64位hex> 指定官方哈希，或确认来源可信后加 --allow-unverified"
+      return 1
     fi
   fi
-  got="$(sha256sum "$file" | awk '{print $1}')"
+
+  [[ "$want" =~ ^[0-9a-fA-F]{64}$ ]] || { warn "哈希格式异常：$want"; return 1; }
+  got="$(sha256sum "$file" | awk '{print tolower($1)}')"
+  want="${want,,}"
   if [[ "$got" == "$want" ]]; then
     ok "SHA256 校验通过（${got:0:16}…）"
-  else
-    die "SHA256 不匹配！期望 $want，实际 $got —— 已中止，请检查网络或镜像"
+    VERIFIED=1
+    return 0
   fi
+  warn "SHA256 不匹配！期望 ${want:0:16}…，实际 ${got:0:16}…（--allow-unverified 也不会放行）"
+  return 1
+}
+
+# 压缩包成员预检：拒绝设备/FIFO、绝对路径、.. 与 firefox/ 之外的顶层
+check_tarball_members() {  # $1=tarball
+  local bad
+  bad="$(tar -tvf "$1" 2>/dev/null | awk '
+    { t = substr($0,1,1)
+      if (t != "d" && t != "-" && t != "l") { print "不允许的成员类型：" t " " $0; exit }
+    }')" || die "读取压缩包目录失败（文件损坏？）"
+  [[ -z "$bad" ]] || die "压缩包安全预检失败：$bad"
+
+  bad="$(tar -tf "$1" 2>/dev/null | awk '
+    { p=$0; sub(/^\.\//,"",p)
+      if (p ~ /^\// || p ~ /(^|\/)\.\.($|\/)/) { print "危险路径：" p; exit }
+      if (p !~ /^firefox(\/|$)/) { print "非法顶层成员：" p; exit }
+    }')" || die "读取压缩包成员失败"
+  [[ -z "$bad" ]] || die "压缩包安全预检失败：$bad"
 }
 
 if [[ -x "$FFBIN" && $FORCE -eq 0 ]]; then
@@ -154,32 +226,99 @@ if [[ -x "$FFBIN" && $FORCE -eq 0 ]]; then
 else
   URL="$(resolve_url)"
   [[ -n "$URL" ]] || die "解析 Firefox 下载地址失败（网络？可加 --ff-url <直链>）"
-  VERSION="$(basename "$URL")"; VERSION="${VERSION#firefox-}"; VERSION="${VERSION%.tar.xz}"
+  clean_url="${URL%%[?#]*}"
+  VERSION="$(basename "$clean_url")"; VERSION="${VERSION#firefox-}"; VERSION="${VERSION%.tar.xz}"
   note "版本 $VERSION"
   note "地址 $URL"
 
   mkdir -p "$DIR/download"
-  TARBALL="$DIR/download/firefox-$VERSION.tar.xz"
-  if [[ -s "$TARBALL" ]] && tar -tf "$TARBALL" >/dev/null 2>&1; then
-    ok "压缩包已存在，跳过下载"
-  else
-    rm -f "$TARBALL.part"
-    note "下载中（约 90MB）…"
-    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -C - -o "$TARBALL.part" "$URL"; then
-      rm -f "$TARBALL.part"
-      curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$TARBALL.part" "$URL" ||
-        die "下载失败，可用 --ff-url 指定镜像直链"
+  TARBALL="$DIR/download/firefox-${VERSION}-${LANG_CODE}.tar.xz"
+  PART=""; STAGE=""; OLD=""; SWAPPED=0
+
+  # 单出口清理：信号只负责退出，还原/清理由 EXIT 统一做一次（避免 trap 重入）
+  cleanup_install() {
+    local rc=$?
+    trap '' EXIT INT TERM
+    set +e
+    if (( SWAPPED )) && [[ ! -e "$DIR/firefox" && ! -L "$DIR/firefox" ]] \
+       && [[ -n "$OLD" && ( -e "$OLD" || -L "$OLD" ) ]]; then
+      mv -T "$OLD" "$DIR/firefox" || warn "还原旧目录失败，手工恢复：mv -T '$OLD' '$DIR/firefox'"
     fi
-    mv "$TARBALL.part" "$TARBALL"
-    ok "下载完成（$(du -h "$TARBALL" | cut -f1)）"
+    [[ -n "$PART" ]] && rm -f "$PART"
+    [[ -n "$STAGE" && -d "$STAGE" ]] && rm -rf "$STAGE"
+    exit "$rc"
+  }
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap cleanup_install EXIT
+
+  # 缓存的包先校验；只有哈希不匹配才删（拿不到 sums/没网时不该把好包删掉）
+  if [[ -s "$TARBALL" ]]; then
+    if verify_tarball "$URL" "$TARBALL"; then
+      ok "压缩包已存在且校验通过，跳过下载"
+    else
+      warn "缓存的压缩包校验不通过，删除后重新下载"
+      rm -f "$TARBALL"
+    fi
   fi
 
-  verify_tarball "$URL" "$TARBALL"
+  if [[ ! -s "$TARBALL" ]]; then
+    PART="$(mktemp "$DIR/download/.firefox-${VERSION}.part.XXXXXX")" || die "建下载临时文件失败（$DIR/download 可写？）"
+    note "下载中（约 90MB）…"
+    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "$PART" "$URL" ||
+      die "下载失败，可用 --ff-url 指定镜像直链"
+    verify_tarball "$URL" "$PART" || die "下载物校验失败（哈希错误不会被 --allow-unverified 放行）"
+    mv -f "$PART" "$TARBALL"; PART=""
+    if (( VERIFIED )); then
+      ok "下载完成并校验通过（$(du -h "$TARBALL" | cut -f1)）"
+    else
+      warn "下载完成（未校验，$(du -h "$TARBALL" | cut -f1)）"
+    fi
+  fi
 
-  rm -rf "$DIR/firefox"
-  tar -xf "$TARBALL" -C "$DIR" || die "解压失败（tar 支持 xz 吗？）"
-  chmod +x "$DIR/firefox/firefox" "$DIR/firefox/firefox-bin" 2>/dev/null || true
-  ok "解压到 $DIR/firefox"
+  check_tarball_members "$TARBALL"
+
+  # 暂存目录放在 $DIR 里：和 $DIR/firefox 同一文件系统，mv 才是 rename 而不是跨盘复制
+  STAGE="$(mktemp -d "$DIR/.firefox.stage.XXXXXX")" || die "建暂存目录失败（$DIR 可写？）"
+  tar --no-same-owner --no-same-permissions -xf "$TARBALL" -C "$STAGE" || die "解压失败（tar 支持 xz 吗？）"
+
+  extra="$(find "$STAGE" -mindepth 1 -maxdepth 1 ! -name firefox -print -quit)"
+  [[ -z "$extra" ]] || die "压缩包里有意外顶层内容：$extra"
+  [[ -d "$STAGE/firefox" && ! -L "$STAGE/firefox" ]] || die "压缩包里没有 firefox/ 目录"
+  local_file=""
+  for local_file in firefox firefox-bin application.ini; do
+    [[ -f "$STAGE/firefox/$local_file" && ! -L "$STAGE/firefox/$local_file" ]] \
+      || die "firefox/$local_file 缺失或不是普通文件"
+  done
+  # 符号链接不能指向安装目录之外（解压后复查一次）
+  st_real="$(cd "$STAGE/firefox" && pwd -P)"
+  while IFS= read -r -d '' lnk; do
+    ltgt="$(realpath -m "$lnk" 2>/dev/null || true)"
+    [[ -n "$ltgt" && ( "$ltgt" == "$st_real" || "$ltgt" == "$st_real/"* ) ]] \
+      || die "符号链接逃逸出安装目录：$lnk -> ${ltgt:-?}"
+  done < <(find "$STAGE/firefox" -type l -print0)
+
+  chmod +x "$STAGE/firefox/firefox" "$STAGE/firefox/firefox-bin" 2>/dev/null || true
+  [[ -x "$STAGE/firefox/firefox" ]] || die "firefox 不可执行（文件系统禁用了执行权限？）"
+  NEWVER="$(sed -n 's/^Version=//p' "$STAGE/firefox/application.ini" 2>/dev/null | head -1)"
+  [[ "$NEWVER" == "$VERSION" ]] || die "解压出来的版本是 ${NEWVER:-未知}，与目标 $VERSION 不符"
+
+  # 企业策略文件在暂存目录里就删掉，替换后不会再被动过
+  mkdir -p "$STAGE/firefox/distribution"
+  rm -f "$STAGE/firefox/distribution/policies.json"
+
+  if [[ -e "$DIR/firefox" || -L "$DIR/firefox" ]]; then
+    OLD="$DIR/.firefox.old.$$"
+    [[ ! -e "$OLD" && ! -L "$OLD" ]] || die "备份路径已存在：$OLD（上次残留？先手工确认再删）"
+    mv -T "$DIR/firefox" "$OLD" || die "移走旧目录失败（$DIR/firefox 还在，未替换）"
+    SWAPPED=1
+  fi
+  mv -T "$STAGE/firefox" "$DIR/firefox" || die "替换失败（退出时会把旧目录移回）"
+  SWAPPED=0
+  trap - EXIT INT TERM
+  [[ -n "$OLD" ]] && rm -rf "$OLD"
+  rm -rf "$STAGE"; STAGE=""
+  ok "解压到 $DIR/firefox（$VERSION）"
 fi
 
 # ---------------------------------------------------------------- 3. 补 .so
