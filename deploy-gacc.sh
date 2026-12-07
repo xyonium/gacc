@@ -233,14 +233,28 @@ else
 
   mkdir -p "$DIR/download"
   TARBALL="$DIR/download/firefox-${VERSION}-${LANG_CODE}.tar.xz"
-  PART=""; STAGE=""; OLD=""; SWAPPED=0
+  PART=""; STAGE=""; OLD=""; olds=()
 
-  # 单出口清理：信号只负责退出，还原/清理由 EXIT 统一做一次（避免 trap 重入）
+  # 上次被 SIGKILL 可能留下 .firefox.old.*：$DIR/firefox 不在就放回去再继续
+  if [[ ! -e "$DIR/firefox" && ! -L "$DIR/firefox" ]]; then
+    olds=("$DIR"/.firefox.old.*)
+    if [[ -e "${olds[0]}" ]]; then
+      if (( ${#olds[@]} == 1 )); then
+        warn "发现上次中断留下的备份，恢复：${olds[0]}"
+        mv -T "${olds[0]}" "$DIR/firefox" || die "恢复旧目录失败：${olds[0]}"
+      else
+        die "发现多个中断备份（${olds[*]}），请手工确认后用 mv -T 恢复其中一个"
+      fi
+    fi
+  fi
+
+  # 单出口清理：信号只负责退出，还原/清理由 EXIT 统一做一次（避免 trap 重入）。
+  # 判据是实际目录状态，不用标志位：第一次 mv 之后、置标志之前收到信号也能还原。
   cleanup_install() {
     local rc=$?
     trap '' EXIT INT TERM
     set +e
-    if (( SWAPPED )) && [[ ! -e "$DIR/firefox" && ! -L "$DIR/firefox" ]] \
+    if [[ ! -e "$DIR/firefox" && ! -L "$DIR/firefox" ]] \
        && [[ -n "$OLD" && ( -e "$OLD" || -L "$OLD" ) ]]; then
       mv -T "$OLD" "$DIR/firefox" || warn "还原旧目录失败，手工恢复：mv -T '$OLD' '$DIR/firefox'"
     fi
@@ -311,10 +325,8 @@ else
     OLD="$DIR/.firefox.old.$$"
     [[ ! -e "$OLD" && ! -L "$OLD" ]] || die "备份路径已存在：$OLD（上次残留？先手工确认再删）"
     mv -T "$DIR/firefox" "$OLD" || die "移走旧目录失败（$DIR/firefox 还在，未替换）"
-    SWAPPED=1
   fi
   mv -T "$STAGE/firefox" "$DIR/firefox" || die "替换失败（退出时会把旧目录移回）"
-  SWAPPED=0
   trap - EXIT INT TERM
   [[ -n "$OLD" ]] && rm -rf "$OLD"
   rm -rf "$STAGE"; STAGE=""

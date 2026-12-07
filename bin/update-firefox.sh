@@ -111,15 +111,36 @@ PSEOF
   fi
 }
 
+# 所有写模式（含回滚）先拿同一把锁：原来回滚在锁外，能和升级并发
+command -v flock >/dev/null 2>&1 || die "需要 flock（util-linux）"
+LOCK="$ROOT/.ff-update.lock"
+exec 9>"$LOCK"
+flock -n 9 || die "另一个升级/回滚进程正在跑（锁：$LOCK）"
+
+# 上次升级若被 SIGKILL 卡在两次 mv 之间，这里自愈：DIR 缺失/不完整但 PREV 是好的
+RECOVERED=0
+if [[ ! -f "$DIR/application.ini" && -f "$PREV/application.ini" ]]; then
+  if mv -T "$PREV" "$DIR"; then
+    RECOVERED=1
+    warn "检测到上次升级中断，已从 firefox.prev 恢复"
+  else
+    warn "DIR 不完整，且从 firefox.prev 恢复失败（$PREV 仍在）"
+  fi
+fi
+
 # ---------------------------------------------------------------- 回滚
 if (( ROLLBACK )); then
+  if (( RECOVERED )); then
+    ok "已回滚到 $(cur_version "$DIR")"
+    exit 0
+  fi
   [[ -d "$PREV" ]] || die "没有 $PREV，无版本可回滚"
   running && die "还有浏览器在运行，先全部关掉"
   # $DIR 可能被上次中断的升级留成「不存在」或「只解压了一半」，两种情况都要能回滚
-  if [[ -d "$DIR" ]]; then
-    mv "$DIR" "$DIR.broken.$(date +%s)" || die "无法移走当前 $DIR"
+  if [[ -e "$DIR" || -L "$DIR" ]]; then
+    mv -T "$DIR" "$DIR.broken.$(date +%s).$$" || die "无法移走当前 $DIR"
   fi
-  mv "$PREV" "$DIR" || die "回滚失败：$PREV 还在，可手工 mv 回去"
+  mv -T "$PREV" "$DIR" || die "回滚失败：$PREV 还在，可手工 mv 回去"
   ok "已回滚到 $(cur_version "$DIR")"
   exit 0
 fi
@@ -180,26 +201,24 @@ fi
 URL="${BASE_URL}/${VERSION}/linux-x86_64/${LANG_}/firefox-${VERSION}.tar.xz"
 SUMS="${BASE_URL}/${VERSION}/SHA256SUMS"
 
-# 同一时间只允许一个升级进程：两个并发升级会互相搬走 $DIR
-command -v flock >/dev/null 2>&1 || die "需要 flock（util-linux）"
-LOCK="$ROOT/.ff-update.lock"
-exec 9>"$LOCK"
-flock -n 9 || die "另一个升级进程正在跑（锁：$LOCK）"
-
 # 暂存目录必须和 $DIR 同一文件系统，否则 mv 是「复制 + 删除」，中断就半截
 TMP="$(mktemp -d "$ROOT/.ff-update.XXXXXX")" || die "建暂存目录失败（$ROOT 可写？）"
 
-# 替换期间被打断就还原：$DIR 已被移走、新目录还没就位时，把 $PREV 移回来
-SWAP=0
+# 替换期间被打断就还原。判据用「实际目录状态」而不是标志位：
+# 若在第一次 mv 之后、置标志之前收到信号，标志位会漏掉恢复窗口。
 restore_ff() {
-  if (( SWAP )); then
-    [[ -d "$DIR" ]] && rm -rf "$DIR"
-    [[ -d "$PREV" ]] && mv "$PREV" "$DIR"
-    SWAP=0
+  local rc=$?
+  trap '' EXIT INT TERM
+  set +e
+  if [[ ! -e "$DIR" && ! -L "$DIR" && -d "$PREV" ]]; then
+    mv -T "$PREV" "$DIR" || warn "还原失败：$PREV 仍在，请手工 mv -T '$PREV' '$DIR'"
   fi
   [[ -n "${TMP:-}" && -d "$TMP" ]] && rm -rf "$TMP"
+  exit "$rc"
 }
-trap restore_ff EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap restore_ff EXIT
 
 say "下载"
 ok "$URL"
@@ -256,9 +275,7 @@ if running; then
 fi
 [[ -d "$PREV" ]] && rm -rf "$PREV"
 mv -T "$DIR" "$PREV" || die "移走旧目录失败（旧目录还在，未替换）"
-SWAP=1
 mv -T "$TMP/x/firefox" "$DIR" || die "替换失败（退出时会把旧目录移回）"
-SWAP=0
 trap - EXIT INT TERM
 rm -rf "$TMP"; TMP=""
 ok "已升级：$CUR → $(cur_version "$DIR")"
