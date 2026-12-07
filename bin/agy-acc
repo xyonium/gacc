@@ -438,6 +438,24 @@ sync_mcp() {  # $1=槽位名；0=已就绪 1=失败 2=跳过（有 agy 在跑）
   return 0
 }
 
+mcp_redact() {  # $1=JSON 文件 -> stdout（header 里 token/secret/key/password/auth/credential 打码）
+  python3 - "$1" <<'PY'
+import json, re, sys
+
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as exc:  # noqa: BLE001 - report and let the caller decide
+    sys.exit(f"不是合法 JSON：{exc}")
+for server in (doc.get("mcpServers") or {}).values():
+    headers = server.get("headers")
+    if isinstance(headers, dict):
+        for key in headers:
+            if re.search(r"token|secret|key|password|auth|credential", key, re.I):
+                headers[key] = "***REDACTED***"
+sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+PY
+}
+
 cmd_mcp() {
   local sub="${1:-status}" slot="" reveal=0 d n tmp target failed=0
   case "$sub" in
@@ -477,11 +495,14 @@ cmd_mcp() {
       say "密钥: $MCP_ENVFILE"
       ;;
     show | diff)
-      slot="${2:-}"
-      if [[ "$slot" == "--reveal" ]]; then
-        reveal=1
-        slot="${3:-}"
-      fi
+      local arg
+      shift || true
+      for arg in "$@"; do
+        case "$arg" in
+          --reveal) reveal=1 ;;
+          *) [[ -z "$slot" ]] && slot="$arg" ;;
+        esac
+      done
       if [[ -z "$slot" ]]; then
         for d in "$SLOTS"/*/; do
           [[ -d "$d" ]] && { slot="$(basename "$d")"; break; }
@@ -498,12 +519,22 @@ cmd_mcp() {
           die "渲染失败"
         fi
         target="$(mcp_target "$slot")"
-        if [[ -f "$target" ]]; then
-          diff -u "$target" "$tmp" || true
+        local old_side="$target" redacted=""
+        if [[ -f "$target" && $reveal -eq 0 ]]; then
+          redacted="$(mktemp)"
+          if ! mcp_redact "$target" > "$redacted"; then
+            rm -f "$tmp" "$redacted"
+            die "现有配置不是合法 JSON，拒绝在未脱敏的情况下 diff（确认无密钥后用 --reveal）"
+          fi
+          old_side="$redacted"
+        fi
+        if [[ -f "$old_side" ]]; then
+          diff -u "$old_side" "$tmp" || true
         else
           diff -u /dev/null "$tmp" || true
         fi
         rm -f "$tmp"
+        if [[ -n "$redacted" ]]; then rm -f "$redacted"; fi
       fi
       ;;
     sync)
@@ -553,9 +584,11 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
   # flock 进程里，agy 及其子进程不会继承锁 fd（否则残留孙进程会永久占锁）。
   if [[ "${AGY_SLOT_LOCK:-1}" != "0" ]]; then
     lock_wait="${AGY_SLOT_LOCK_WAIT:-300}"
-    # 只读查询（usage/models/--version）不该等一次长任务：给个短超时快速失败
-    case " $* " in
-      *" usage "* | *" models "* | *" --version "*) lock_wait="${AGY_SLOT_LOCK_WAIT_META:-5}" ;;
+    # 只读查询（usage/models/--version）不该等一次长任务：给个短超时快速失败。
+    # 只看第一个参数——提示词里出现 "usage" 之类的词不能被误判，否则繁忙槽位上的
+    # 正常委派会以 5 秒超时失败。
+    case "${1:-}" in
+      usage | models | --version | -V) lock_wait="${AGY_SLOT_LOCK_WAIT_META:-5}" ;;
     esac
     if ! flock -o -n "$d/.agy.lock" true 2>/dev/null; then
       info "槽位 $name 已有 agy 在运行，排队最多 ${lock_wait}s（AGY_SLOT_LOCK=0 可关）"

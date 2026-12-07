@@ -264,8 +264,9 @@ cp etc/agy-mcp.env.example etc/agy-mcp.env # 填真实地址与 token，然后 c
 ```bash
 ./bin/agy-acc mcp                       # 各槽位状态：已同步 / 待同步 / 渲染失败
 ./bin/agy-acc mcp show 2                # 渲染结果（token 类字段默认打码）
-./bin/agy-acc mcp show 2 --reveal       # 明文
-./bin/agy-acc mcp diff 2                # 与槽位现有文件的差异（同样默认打码）
+./bin/agy-acc mcp show 2 --reveal       # 明文（--reveal 放前放后都行）
+./bin/agy-acc mcp diff 2                # 与槽位现有文件的差异，两边都打码
+./bin/agy-acc mcp diff 2 --reveal       # 明文的差异
 ./bin/agy-acc mcp sync 2 | all          # 手动同步；有 agy 在跑的槽位会跳过
 ```
 
@@ -308,6 +309,10 @@ AGY_NO_PROXY_EXTRA=.example.com
 
 同一槽位同一时间只允许一个 `agy`：`bin/agy-acc <槽位> ...` 与 `login` 都走 `flock`，排队上限
 `AGY_SLOT_LOCK_WAIT`（默认 300 秒），超时直接报错而不是无限等。`AGY_SLOT_LOCK=0` 关闭。
+
+只读查询（`usage` / `models` / `--version`）用短超时 `AGY_SLOT_LOCK_WAIT_META`（默认 5 秒）快速失败，
+否则一次长时间委派期间查额度会白等五分钟。判定**只看第一个参数**——提示词里出现 "usage" 这类词
+不会误判成只读查询。
 
 锁用 `flock -o`（运行命令前关掉锁 fd），因此 `agy` 及其拉起的 MCP/工具子进程不会继承锁 fd；
 否则残留的孙进程会让锁永远不释放。并发委派多个槽位互不影响。
