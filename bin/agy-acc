@@ -19,6 +19,7 @@
 #    ./bin/agy-acc mcp                 各槽位 MCP 配置是否与模板一致
 #    ./bin/agy-acc mcp sync all        按 etc/agy-mcp.json 重新生成所有槽位的 MCP 配置
 #    ./bin/agy-acc mcp diff 2          看槽位 2 与模板的差异
+#    ./bin/agy-acc mcp init            首次启用 MCP（复制 etc/agy-mcp.example.json）
 #    ./bin/agy-acc mcp show 2 --reveal 看渲染结果（默认把 token 类字段打码）
 #
 #  环境变量：AGY_SLOT_LOCK=0 关槽位串行锁；AGY_SLOT_LOCK_WAIT=300 排队上限秒数；
@@ -263,6 +264,7 @@ cmd_shell() {  # $1=槽位名
 #   ${VAR}                           etc/agy-mcp.env 或环境变量（环境变量优先）
 MCP_TEMPLATE="${AGY_MCP_TEMPLATE:-$ROOT/etc/agy-mcp.json}"
 MCP_ENVFILE="${AGY_MCP_ENV:-$ROOT/etc/agy-mcp.env}"
+MCP_EXAMPLE="$ROOT/etc/agy-mcp.example.json"
 
 mcp_target() { printf '%s/%s/home/.gemini/config/mcp_config.json' "$SLOTS" "$1"; }
 slot_exists() { [[ -d "$(slot_dir "$1")" ]]; }
@@ -276,10 +278,10 @@ mcp_render() {  # $1=槽位  $2=1 打码/0 明文 -> stdout；返回 3=无模板
   local slot="$1" redact="${2:-0}"
   [[ -f "$MCP_TEMPLATE" ]] || return 3
   MCP_SLOT="$slot" MCP_HOME="$SLOTS/$slot/home" MCP_ROOT="$ROOT" MCP_REDACT="$redact" \
-  python3 - "$MCP_TEMPLATE" "$MCP_ENVFILE" <<'PY'
+  python3 - "$MCP_TEMPLATE" "$MCP_ENVFILE" "$MCP_EXAMPLE" <<'PY'
 import json, os, re, sys
 
-path, env_path = sys.argv[1], sys.argv[2]
+path, env_path, example_path = sys.argv[1], sys.argv[2], sys.argv[3]
 slot, home, root = os.environ["MCP_SLOT"], os.environ["MCP_HOME"], os.environ["MCP_ROOT"]
 redact = os.environ.get("MCP_REDACT") == "1"
 
@@ -321,11 +323,32 @@ if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers"), dict):
 placeholder = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _collect(node):
+    """Every string leaf of the parsed template — placeholders only live there."""
+    if isinstance(node, str):
+        strings.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            _collect(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            _collect(value)
+
+
+strings = []
+_collect(doc)
+missing = sorted({m.group(1) for m in placeholder.finditer("\n".join(strings))} - set(values))
+if missing:
+    sys.exit(
+        "MCP 模板缺变量：" + ", ".join("${" + name + "}" for name in missing)
+        + f"\n  修：cp {example_path.replace('.example.json', '.env.example')} {env_path}"
+        + f"\n      然后填好上面这些键（chmod 600 {env_path}），再跑 ./bin/agy-acc mcp sync all"
+        + "\n  不要 MCP：rm etc/agy-mcp.json 或 export AGY_MCP_SYNC=0"
+    )
+
+
 def lookup(match):
-    name = match.group(1)
-    if name not in values:
-        sys.exit(f"MCP 模板缺变量：${{{name}}}（写进 {env_path} 或导出为环境变量）")
-    return values[name]
+    return values[match.group(1)]
 
 
 def walk(node):
@@ -419,7 +442,12 @@ cmd_mcp() {
   local sub="${1:-status}" slot="" reveal=0 d n tmp target failed=0
   case "$sub" in
     status | "")
-      say "模板    : $MCP_TEMPLATE$([[ -f "$MCP_TEMPLATE" ]] || echo '（缺失）')"
+      if [[ ! -f "$MCP_TEMPLATE" ]]; then
+        say "MCP 未启用（可选）。启用：./bin/agy-acc mcp init"
+        say "  模板样例: $MCP_EXAMPLE"
+        return 0
+      fi
+      say "模板    : $MCP_TEMPLATE"
       say "密钥    : $MCP_ENVFILE$([[ -f "$MCP_ENVFILE" ]] || echo '（缺失，可只用环境变量）')"
       for d in "$SLOTS"/*/; do
         [[ -d "$d" ]] || continue
@@ -427,8 +455,25 @@ cmd_mcp() {
         printf '  %-6s %s\n' "$n" "$(mcp_state "$n")"
       done
       ;;
+    init)
+      if [[ -f "$MCP_TEMPLATE" ]]; then
+        say "已存在：$MCP_TEMPLATE（要重来就先删掉它）"
+      else
+        [[ -f "$MCP_EXAMPLE" ]] || die "找不到模板样例：$MCP_EXAMPLE"
+        cp "$MCP_EXAMPLE" "$MCP_TEMPLATE"
+        chmod 600 "$MCP_TEMPLATE"
+        say "✔ 已创建 $MCP_TEMPLATE（内容只有 \${VAR} 占位，真实值别写进去）"
+      fi
+      say ""
+      say "下一步："
+      say "  1) cp $ROOT/etc/agy-mcp.env.example $MCP_ENVFILE && chmod 600 $MCP_ENVFILE"
+      say "  2) 填里面的 MCP 地址与 token（也可以导出同名环境变量，环境变量优先）"
+      say "  3) ./bin/agy-acc mcp sync all"
+      say "不要 MCP：rm $MCP_TEMPLATE 或 export AGY_MCP_SYNC=0"
+      ;;
     path)
       say "模板: $MCP_TEMPLATE"
+      say "样例: $MCP_EXAMPLE"
       say "密钥: $MCP_ENVFILE"
       ;;
     show | diff)
@@ -474,7 +519,7 @@ cmd_mcp() {
       fi
       return "$failed"
       ;;
-    *) die "未知子命令：$sub（status | show [--reveal] [槽位] | diff [--reveal] [槽位] | sync [槽位|all] | path）" ;;
+    *) die "未知子命令：$sub（status | init | show [--reveal] [槽位] | diff [--reveal] [槽位] | sync [槽位|all] | path）" ;;
   esac
 }
 

@@ -46,6 +46,22 @@ cd gacc-install && ./bin/gacc 1      # 启动第 1 个账户
 ./bin/gacc 1 --stop
 ```
 
+### 可选：给 agy 配 MCP
+
+`agy` 的 MCP 配置跟着 `$HOME` 走，所以每个槽位要各自一份。gacc 用「模板 + 一条命令」解决：
+
+```bash
+./bin/agy-acc mcp init                     # 复制 etc/agy-mcp.example.json → etc/agy-mcp.json
+cp etc/agy-mcp.env.example etc/agy-mcp.env # 填 MCP 地址与 token（已 gitignore）
+chmod 600 etc/agy-mcp.env
+./bin/agy-acc mcp sync all                 # 渲染进每个槽位
+./bin/agy-acc mcp status                   # 全是「已同步」即为成功
+```
+
+不想用 MCP 也没关系：不跑 `mcp init` 就行（或 `rm etc/agy-mcp.json`、或 `export AGY_MCP_SYNC=0`），
+`agy` 会用它自己已有的配置。缺变量时命令会直接列出缺哪些键、下一步该跑什么。
+细节见 [`docs/antigravity.md`](docs/antigravity.md#mcp模板化换槽位自动生成)。
+
 ## 它是什么 / 不是什么
 
 | 能做到 | 怎么做到 |

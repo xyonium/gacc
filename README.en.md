@@ -49,6 +49,23 @@ Already installed? Then just:
 ./bin/gacc 1 --stop
 ```
 
+### Optional: MCP for agy
+
+`agy` keeps its MCP config inside `$HOME`, so every slot needs its own copy. gacc turns that into a
+template plus one command:
+
+```bash
+./bin/agy-acc mcp init                     # copy etc/agy-mcp.example.json -> etc/agy-mcp.json
+cp etc/agy-mcp.env.example etc/agy-mcp.env # fill in MCP URLs and tokens (gitignored)
+chmod 600 etc/agy-mcp.env
+./bin/agy-acc mcp sync all                 # render into every slot
+./bin/agy-acc mcp status                   # all "已同步" means done
+```
+
+No MCP? Do not run `mcp init` (or `rm etc/agy-mcp.json`, or `export AGY_MCP_SYNC=0`) and `agy` keeps
+whatever config it already had. When a variable is missing the command lists the missing keys and the
+exact next step. Details: [`docs/antigravity.md`](docs/antigravity.md#mcp模板化换槽位自动生成).
+
 ## What it does / does not do
 
 | ✅ | How |

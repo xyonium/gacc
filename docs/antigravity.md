@@ -239,9 +239,24 @@ AGY_SLOT=2 npm --prefix /tmp/dsh-sub run smoke -- --command "$PWD/bin/agy-acc" \
 agy 只读 `$HOME/.gemini/config/mcp_config.json`，而每个槽位一个 HOME，所以「换槽位」会换掉整份
 MCP 配置。gacc 用一个模板解决：**模板是唯一的源，槽位里的文件是生成物**。
 
+### 第一次启用（三步）
+
+```bash
+./bin/agy-acc mcp init                     # 复制 etc/agy-mcp.example.json → etc/agy-mcp.json
+cp etc/agy-mcp.env.example etc/agy-mcp.env # 填真实地址与 token，然后 chmod 600
+./bin/agy-acc mcp sync all && ./bin/agy-acc mcp status
+```
+
+模板里的 `${VAR}` 就是 `etc/agy-mcp.env` 的键；环境变量优先于文件，所以也能临时覆盖：
+`RANCHER_R_TOKEN=xxx ./bin/agy-acc 2 -p "hi"`。缺键时 `mcp sync` 会列出全部缺的键和下一步。
+
+不想用 MCP：不跑 `mcp init`（或 `rm etc/agy-mcp.json`、`export AGY_MCP_SYNC=0`），
+`agy` 继续用它自己的 `mcp_config.json`。
+
 | 路径 | 作用 | 是否提交 |
 |---|---|---|
-| `etc/agy-mcp.json` | 模板，支持 `{{SLOT}}` `{{HOME}}` `{{GACC_ROOT}}` 和 `${VAR}` | ✅ |
+| `etc/agy-mcp.example.json` | 模板样例，支持 `{{SLOT}}` `{{HOME}}` `{{GACC_ROOT}}` 和 `${VAR}` | ✅ |
+| `etc/agy-mcp.json` | 本机启用后的模板（`mcp init` 复制来的；要加 server 改这个） | ❌ gitignore |
 | `etc/agy-mcp.env` | 上面 `${VAR}` 的取值（地址、token） | ❌ gitignore |
 | `etc/agy-acc.env` | 本地私有变量，如 `AGY_NO_PROXY_EXTRA=.example.com` | ❌ gitignore |
 | `<槽位>/home/.gemini/config/mcp_config.json` | 生成物，每次 run/login/shell 前按模板覆盖 | — |
