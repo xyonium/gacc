@@ -62,6 +62,10 @@ chmod 600 etc/agy-mcp.env
 `agy` 会用它自己已有的配置。缺变量时命令会直接列出缺哪些键、下一步该跑什么。
 细节见 [`docs/antigravity.md`](docs/antigravity.md#mcp模板化换槽位自动生成)。
 
+> 槽位的出口是 `gacc` 那条本地中继（`slot 4 ↔ runtime/acc04/relay.port`）。中继不随开机回来，
+> 所以 `agy-acc run/login/shell` 启动前会先把它拉起来；`./bin/agy-acc list` 的端口列带 ✅/❌，
+> 一眼能看出哪个槽位现在没网。
+
 ## 它是什么 / 不是什么
 
 | 能做到 | 怎么做到 |
@@ -115,6 +119,14 @@ RFP 会把**所有**账户抹成同一组值（时区强制 UTC、语言强制 e
 `--set-proxy` 只写配置并渲染 `user.js`，**不会启动浏览器**，下次 `./bin/gacc 2` 时生效。
 支持 `socks5://`、`socks4://`、`http://`、`https://`、`direct`；用户名密码可选。
 
+带认证的 SOCKS5：Firefox 原生不支持用户名/密码，`gacc` 会在本机起一条免认证中继
+（`Firefox → 127.0.0.1:210NN → 中继 → 你的 SOCKS5`），随浏览器启动、随 `--stop` 结束。
+只想拉中继、不开浏览器：
+
+```bash
+./bin/gacc 4 --relay    # ✔ acc04 中继就绪：127.0.0.1:21004 → socks5://…@…
+```
+
 > 密码别写在命令行（会进 `~/.bash_history` 和 `ps`）。用 `assign-proxies.sh` 的环境变量方式，
 > 或事后清 history。写进 `proxy.conf` / `user.js` 的密码文件权限是 `600`。
 
@@ -139,8 +151,9 @@ GACC_PX_USER=alice GACC_PX_PASS=secret \
 ```
 
 分配规则是 round-robin：账户号 `i` 取第 `(i-1) % 端口数` 个端口。
-凭据写进 `profiles/accNN/proxy.conf`（权限 `600`），下次启动渲染成
-`network.proxy.socks_username` / `socks_password`。
+凭据写进 `profiles/accNN/proxy.conf`（权限 `600`）。Firefox 没有 SOCKS5 用户名/密码支持，
+所以带凭据时由 `gacc` 起一条 loopback 中继，浏览器只连中继
+（`Firefox → 127.0.0.1:210NN → 中继 → 你的 SOCKS5`）。
 
 `--check` 默认对每个代理采样 6 次（间隔 1 秒，可用 `GACC_PX_SAMPLES` / `GACC_PX_INTERVAL` 调整）：
 连不通直接标红；**同一代理返回多个不同 IP 会告警"出口在轮换"**——这正是最容易被 Google

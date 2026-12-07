@@ -305,6 +305,31 @@ AGY_NO_PROXY_EXTRA=.example.com
 用 `AGY_NO_PROXY` 整体替换，`AGY_NO_PROXY_EXTRA` 追加。实测结果：`*.example.com` 直连、
 `api.ipify.org` 与 Google 端点仍走 relay 出口。
 
+### 中继不在 = 槽位没网（2026-12-07 实测）
+
+槽位的出口不是自己的进程，而是 `gacc` 起的那条本地中继：`slot 4 ↔ runtime/acc04/relay.port`。
+中继不会随开机回来，而 `ALL_PROXY=socks5://127.0.0.1:21004` 是**启动时写死**的，于是出现：
+
+```
+Antigravity 界面能打开 → 登录/对话一直转圈或「无法连接」
+Firefox 同账户同样打不开网页（但它至少会报 Unable to connect）
+```
+
+这次的直接原因是 `gacc` 的一个 bug：重启后 `relay.pid` 里的 PID（1451）被别的进程线程复用了，
+`kill -0` 返回 0，`ensure_relay` 误判「中继在跑」而跳过启动。已修（判据改成
+`/proc/<pid>/cmdline` 必须是 `socks-relay.py` + 端口真的在监听）。
+
+现在的行为：
+
+```bash
+./bin/gacc 4 --relay          # 只拉中继，不开浏览器；中继在就复用
+./bin/agy-acc list            # 出口端口列带 ✅/❌，一眼看出哪个槽位没网
+./bin/agy-acc 4 --check       # relay 端口 : 21004 ✅ 在听
+```
+
+`agy-acc run` / `login` / `shell` 在启动前都会先调一次 `gacc <acc> --relay`，
+把中继拉起来；失败只告警不挡启动（直连或免认证账户本来就没有中继）。
+
 ### 槽位串行锁
 
 同一槽位同一时间只允许一个 `agy`：`bin/agy-acc <槽位> ...` 与 `login` 都走 `flock`，排队上限

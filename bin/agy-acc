@@ -101,6 +101,24 @@ relay_port() {  # $1=槽位名  $2=账户号（可空）
   if [[ -n "$pf" ]]; then tr -d '[:space:]' < "$pf"; fi
 }
 
+relay_live() {  # $1=端口；空或没在听都返回 1
+  local p="${1:-}"
+  [[ -n "$p" ]] || return 1
+  (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null
+}
+
+# agy 的出口 = gacc 起的本地中继。中继不随开机自动回来，于是 relay.port 还在、
+# 却没人监听 —— ALL_PROXY 指向死端口，表现为「界面能开、网连不上」。
+# 启动前顺手把它拉起来；失败只告警（直连/免认证账户本来就没有中继）。
+relay_ready() {  # $1=槽位名  $2=账户号（可空）
+  local n="${2:-}" g="$ROOT/bin/gacc" port
+  [[ -n "$n" && -x "$g" ]] || return 0
+  "$g" "$n" --relay >/dev/null 2>&1 || return 1
+  port="$(relay_port "$1" "$n")"
+  [[ -n "$port" ]] || return 0
+  relay_live "$port"
+}
+
 # 登录态：agy CLI 只认自己的 antigravity-cli 凭据，不认 GUI 的 oauth_creds.json
 # （实测 1.5.25：槽位里有 oauth_creds.json 时 agy usage 仍报 "Please sign in"）
 login_state() {  # $1=槽位目录
@@ -129,15 +147,18 @@ cmd_list() {
   say "runtime  : $RUNTIME"
   [[ -d "$SLOTS" ]] || { say "还没有槽位。新建：$ROOT/bin/agsw login <账户号>"; return 0; }
   printf '\n%-8s %-16s %-10s %-8s %s\n' 槽位 登录态 出口端口 代理 配置目录
-  local d name acc port
+  local d name acc port mark
   for d in "$SLOTS"/*/; do
     [[ -d "$d" ]] || continue
     name="$(basename "$d")"
     acc="${GACC_ACC:-$name}"
     [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
     port="$(relay_port "$name" "$acc")"
+    if [[ -z "$port" ]]; then mark="—"
+    elif relay_live "$port"; then mark="✅"
+    else mark="❌"; fi
     printf '%-8s %-16s %-10s %-8s %s\n' \
-      "$name" "$(login_state "$d")" "${port:-—}" \
+      "$name" "$(login_state "$d")" "${port:-—}$mark" \
       "$([[ -n "$port" ]] && echo "$SCHEME" || echo 无)" "$d"
   done
 }
@@ -181,7 +202,13 @@ cmd_check() {  # $1=槽位名
   say "HOME       : $h"
   say "登录态     : $(login_state "$d")"
   say "出口账户   : ${acc:-（未映射，用 --gacc N 指定）}"
-  say "relay 端口 : ${port:-（没找到 relay.port，relay 没起？）}"
+  if relay_live "$port"; then
+    say "relay 端口 : $port ✅ 在听"
+  elif [[ -n "$port" ]]; then
+    say "relay 端口 : $port ❌ 没在听（agy 会连不上网；run/login 会自动拉起，也可 $ROOT/bin/gacc $acc --relay）"
+  else
+    say "relay 端口 : （没有中继，走直连出口）"
+  fi
   say "agy        : $(find_agy || echo '未安装')"
   [[ -f "$h/.gemini/config/mcp_config.json" ]] \
     && say "MCP 配置   : $h/.gemini/config/mcp_config.json" \
@@ -237,6 +264,8 @@ cmd_login() {  # $1=槽位名
   say "  凭据会落在 $d/home/.gemini/antigravity-cli/"
   bin="$(find_agy || true)"
   [[ -n "$bin" ]] || die "找不到 agy。装：curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  relay_ready "$name" "$acc" \
+    || warn "出口中继没起来，登录可能连不上网（查：$ROOT/bin/gacc $acc --relay）"
   build_slot_env "$name"
   if [[ "${AGY_SLOT_LOCK:-1}" != "0" ]]; then
     exec flock -o -w "${AGY_SLOT_LOCK_WAIT:-300}" "$d/.agy.lock" \
@@ -255,6 +284,7 @@ cmd_shell() {  # $1=槽位名
   step "进入槽位 $name 的 shell（exit 退出）"
   say "HOME=$d/home  代理=${port:+$SCHEME://127.0.0.1:$port}"
   slot_exists "$name" || die "槽位 $name 不存在：$d"
+  relay_ready "$name" "$acc" || warn "出口中继没起来，这个 shell 里的请求会连不上网"
   build_slot_env "$name"
   exec env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "${SHELL:-/bin/bash}"
 }
@@ -568,6 +598,10 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
   port="$(relay_port "$name" "$acc")"
   bin="$(find_agy || true)"
   [[ -n "$bin" ]] || die "找不到 agy。装：curl -fsSL https://antigravity.google/cli/install.sh | bash"
+
+  relay_ready "$name" "$acc" \
+    || warn "出口中继没起来，agy 会连不上网（查：$ROOT/bin/gacc $acc --relay）"
+  port="$(relay_port "$name" "$acc")"
 
   if [[ "$(login_state "$d")" == 未登录* ]]; then
     warn "槽位 $name 没有登录态；agy 会要求登录（$ROOT/bin/agsw login $name）"

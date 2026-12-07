@@ -66,6 +66,10 @@ No MCP? Do not run `mcp init` (or `rm etc/agy-mcp.json`, or `export AGY_MCP_SYNC
 whatever config it already had. When a variable is missing the command lists the missing keys and the
 exact next step. Details: [`docs/antigravity.md`](docs/antigravity.md#mcp模板化换槽位自动生成).
 
+> A slot's egress is the local relay owned by `gacc` (`slot 4 ↔ runtime/acc04/relay.port`). Relays do
+> not come back after a reboot, so `agy-acc run/login/shell` bring it up first, and the port column of
+> `./bin/agy-acc list` carries ✅/❌ so you can see at a glance which slot currently has no network.
+
 ## What it does / does not do
 
 | ✅ | How |
@@ -122,8 +126,16 @@ GACC_PX_USER=alice GACC_PX_PASS=secret \
 ```
 
 Assignment is round-robin: account `i` gets port `(i-1) % count`. Credentials are stored in
-`profiles/accNN/proxy.conf` (mode `600`) and rendered into `network.proxy.socks_username` /
-`socks_password` on the next launch. `--check` probes each proxy three times and warns when a
+`profiles/accNN/proxy.conf` (mode `600`). Firefox has no SOCKS5 username/password support, so when a
+proxy carries credentials gacc starts a loopback relay and points the browser at it
+(`Firefox → 127.0.0.1:210NN → relay → your SOCKS5`). The relay starts with the browser and stops with
+`--stop`; `./bin/gacc N --relay` brings it up without opening a browser:
+
+```bash
+./bin/gacc 4 --relay    # acc04 relay ready: 127.0.0.1:21004 -> socks5://…@…
+```
+
+`--check` probes each proxy three times and warns when a
 single proxy returns **different** exit IPs — the exact pattern that makes Google flag an account.
 
 ### Privileges

@@ -642,6 +642,7 @@ URLS=(); DOCTOR=0
 SYNC_TZ=0
 PURGE=0
 RENDER_ONLY=0
+RELAY_ONLY=0
 SET_PROXY=""; NEWFP=0; SHOWFP=0; FONTS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -655,6 +656,7 @@ while [[ $# -gt 0 ]]; do
     --sync-tz) SYNC_TZ=1; shift ;;
     --purge-legacy-prefs) PURGE=1; shift ;;
     --render) RENDER_ONLY=1; shift ;;
+    --relay) RELAY_ONLY=1; shift ;;
     --set-proxy) SET_PROXY="${2:?--set-proxy 后面要跟代理 URL}"; shift 2 ;;
     --fp) SHOWFP=1; shift ;;
     --new-fp) NEWFP=1; shift ;;
@@ -692,6 +694,22 @@ if [[ "$FONTS" == "1" ]]; then
   fi
 elif [[ "$FONTS" == "0" ]]; then
   rm -f "$PROF_EARLY/fonts.conf"; echo "✔ 已移除账户 $ACC 的字体子集（回到系统全部字体）"
+fi
+
+if (( RELAY_ONLY )); then
+  # 只把中继拉起来，不碰浏览器。给 agy-acc / 手工排查用：
+  # Antigravity 槽位走的就是这台中继，中继不在时它连不上网。
+  ensure_relay "$ACC" || die "账户 $ACC 的中继没起来（见上面日志）"
+  spec="$(cat "$(proxyfile_of "$ACC")" 2>/dev/null || echo direct)"
+  if [[ "$spec" == direct || -z "$spec" ]]; then
+    echo "acc$(printf '%02d' "$ACC") 直连，无需中继"
+  elif [[ "$spec" != *@* ]]; then
+    echo "acc$(printf '%02d' "$ACC") 代理免认证，无需中继（Firefox 直接连上游）"
+  else
+    rp="$(cat "$ROOT/runtime/acc$(printf '%02d' "$ACC")/relay.port" 2>/dev/null || true)"
+    echo "✔ acc$(printf '%02d' "$ACC") 中继就绪：127.0.0.1:$rp → $(mask_spec "$spec")"
+  fi
+  exit 0
 fi
 
 if (( ! PURGE && ! SYNC_TZ && ! SHOWFP && ! DOCTOR && ! RENDER_ONLY )) || [[ -n "$SET_PROXY" ]]; then
