@@ -26,3 +26,6 @@ etc/agy-acc.env
 # Python 字节码（本地跑 py_compile / import 会产生；不该进仓库）
 __pycache__/
 *.pyc
+# 文档里建议的登录态备份（含 cookies/登录数据，绝对不能提交）
+backup*.tgz
+backup*.tar.gz

@@ -152,14 +152,23 @@ if running; then
   fi
 fi
 
-# --auto：挑一个正在监听的中继当下载代理（国内直连 Mozilla 常常很慢）
+# --auto：挑一个账户把中继拉起来当下载代理（国内直连 Mozilla 常常很慢）。
+# 注意不能只扫现有的 relay.port：上面的 --stop 会连同中继一起清理，扫到的都是死端口，
+# 结果是「明明有代理却只能直连下载」。
 if (( AUTO )) && [[ -z "$DL_PROXY" ]]; then
-  for rp in "$ROOT"/runtime/acc*/relay.port; do
-    [[ -f "$rp" ]] || continue
-    p="$(cat "$rp" 2>/dev/null)"; [[ -n "$p" ]] || continue
+  for prof in "$ROOT"/profiles/acc*; do
+    [[ -f "$prof/proxy.conf" ]] || continue
+    spec="$(cat "$prof/proxy.conf" 2>/dev/null || true)"
+    [[ "$spec" == *@* ]] || continue          # 只有带凭据的才需要我们起中继
+    n="$(basename "$prof" | sed 's/^acc0*//')"
+    "$ROOT/bin/gacc" "$n" --relay >/dev/null 2>&1 || continue
+    p="$(cat "$ROOT/runtime/acc$(printf '%02d' "$n")/relay.port" 2>/dev/null || true)"
+    [[ -n "$p" ]] || continue
     if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
       exec 3<&- 2>/dev/null || true
-      DL_PROXY="socks5h://127.0.0.1:$p"; ok "下载走本地中继：$DL_PROXY"; break
+      DL_PROXY="socks5h://127.0.0.1:$p"
+      ok "下载走本地中继：$DL_PROXY（acc$n）"
+      break
     fi
   done
 fi
