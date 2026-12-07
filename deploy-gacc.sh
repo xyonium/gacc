@@ -859,11 +859,20 @@ chmod +x "$DIR/bin/gacc"
 ok "bin/gacc"
 
 # 其余脚本也要一起装过去，否则 --fonts / 快捷方式 / Antigravity 槽位都用不了
-for f in gen-fonts.sh install-shortcuts.sh agsw install-antigravity.sh; do
+for f in gen-fonts.sh install-shortcuts.sh agsw install-antigravity.sh agy-acc \
+         assign-proxies.sh socks-relay.py update-firefox.sh; do
   if [[ -f "$SCRIPT_DIR/bin/$f" ]]; then
     cp "$SCRIPT_DIR/bin/$f" "$DIR/bin/$f"
     chmod +x "$DIR/bin/$f"
     ok "bin/$f"
+  fi
+done
+
+# agy 的 MCP 样例：agy-acc mcp init 从这里复制，缺了就只能手工造模板
+for f in agy-mcp.example.json agy-mcp.env.example; do
+  if [[ -f "$SCRIPT_DIR/etc/$f" ]]; then
+    cp "$SCRIPT_DIR/etc/$f" "$DIR/etc/$f"
+    ok "etc/$f"
   fi
 done
 
