@@ -38,6 +38,11 @@ say()  { printf '%s\n' "$*"; }
 step() { printf '\n\033[32m==>\033[0m %s\n' "$*"; }
 die()  { printf '\033[31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 
+# 槽位名会拼进路径并参与 rm -rf：必须以字母数字开头、只含 [A-Za-z0-9._-]。
+# 这条正则天然排除空串、"."、".."、"a/b"、"../x"，否则 `agsw rm ""` 会删掉整个 $SLOTS。
+valid_slot_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+require_slot() { valid_slot_name "$1" || die "非法槽位名：$1（字母数字开头，只含字母数字 . _ -）"; }
+
 # ---------------------------------------------------------------- 二进制探测
 find_bin() {
   if [[ -n "${AGSW_BIN:-}" ]]; then printf '%s\n' "$AGSW_BIN"; return; fi
@@ -89,11 +94,12 @@ cmd_status() {
     pids="$(slot_pids "$name" | tr '\n' ' ')"
     [[ -n "${pids// }" ]] && printf '%-12s pid %s\n' "$name" "$pids"
   done
+  return 0   # 最后一项没在跑时 [[ ]] 会返回 1，别让它变成整个脚本的退出码
 }
 
 cmd_new() {
   local name="$1"
-  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || die "槽位名只能用字母数字 . _ -"
+  require_slot "$name"
   local d; d="$(slot_dir "$name")"
   if [[ -d "$d" ]]; then
     say "槽位已存在：$d"
@@ -106,12 +112,16 @@ cmd_new() {
 
 # 槽位有自己的 HOME，也就有自己的 mimeapps.list。不把关联搬进来，
 # xdg-open 在槽位里就找不到浏览器，会落到 WSL 的兜底（打开 Windows 浏览器）。
-sync_slot_xdg() {
-  local name="$1" d; d="$(slot_dir "$1")"
+sync_slot_xdg() {  # $1=槽位名 [$2=账户号（--gacc 优先）]
+  local name="$1" acc="${2:-}" d; d="$(slot_dir "$1")"
   local def="${AGSW_DEFAULT_BROWSER:-}"
-  # 槽位名是账户号时，默认配对同号的 gacc 账户（槽位 2 → gacc-acc02）
-  if [[ -z "$def" && "$name" =~ ^[0-9]+$ ]]; then
-    local cand; cand="$(printf 'gacc-acc%02d.desktop' "$name")"
+  # 槽位名是账户号时，默认配对同号的 gacc 账户（槽位 2 → gacc-acc02）；
+  # 显式给了 --gacc N 就以 N 为准，否则槽位 mimeapps.list 会指向错的账户。
+  local num=""
+  if [[ -n "$acc" && "$acc" =~ ^[0-9]+$ ]]; then num=$((10#$acc))
+  elif [[ "$name" =~ ^[0-9]+$ ]]; then num=$((10#$name)); fi
+  if [[ -z "$def" && -n "$num" ]]; then
+    local cand; cand="$(printf 'gacc-acc%02d.desktop' "$num")"
     [[ -f "$HOME/.local/share/applications/$cand" ]] && def="$cand"
   fi
   if [[ -z "$def" ]]; then
@@ -140,6 +150,7 @@ MIME
 
 cmd_run() {
   local name="$1"; shift || true
+  require_slot "$name"
   local bin; bin="$(find_bin)"
   [[ -n "$bin" ]] || die "找不到 antigravity 可执行文件。用 AGSW_BIN=/path/to/antigravity 指定"
   [[ -x "$bin" ]] || die "$bin 不可执行"
@@ -154,6 +165,9 @@ cmd_run() {
       fi
     }
   fi
+  # adopt 只建 home/userdata，其余目录得在这里补齐：
+  # 否则下面的 >>"$d/logs/launch.log" 重定向失败，进程根本起不来。
+  (( DRY )) || mkdir -p "$d"/{home,config,cache,data,userdata,logs}
 
   if [[ -n "$(slot_pids "$name" | head -1)" ]]; then
     say "! 槽位 $name 已经在运行（pid $(slot_pids "$name" | head -1)），不再启动第二个。"
@@ -175,7 +189,7 @@ cmd_run() {
     fi
   fi
 
-  if (( ! DRY )); then sync_slot_xdg "$name"; fi
+  if (( ! DRY )); then sync_slot_xdg "$name" "${GACC:-}"; fi
 
   local -a cmd=("$bin" "--user-data-dir=$(slot_dir "$name")/userdata" "$@")
   if (( DRY )); then
@@ -191,6 +205,8 @@ cmd_run() {
   # 那不在 Electron 的 userData 里，只换 --user-data-dir 会让所有槽位共用同一个账号。
   setsid --fork nohup env \
       HOME="$d/home" \
+      XDG_CONFIG_HOME="$d/home/.config" \
+      XDG_DATA_HOME="$d/home/.local/share" \
       XDG_CACHE_HOME="$d/cache" \
       GSETTINGS_BACKEND=memory \
       "${cmd[@]}" </dev/null >>"$d/logs/launch.log" 2>&1 &
@@ -224,6 +240,7 @@ cmd_login() {
 # 把「默认位置」的那份安装复制进某个槽位（不移动，原样保留）
 cmd_adopt() {
   local name="$1" d src_ud src_gm tmp
+  require_slot "$name"
   d="$(slot_dir "$name")"
   src_ud="$HOME/.config/Antigravity"
   src_gm="$HOME/.gemini"
@@ -267,6 +284,7 @@ cmd_adopt() {
 
 cmd_stop() {
   local name="$1" pids
+  require_slot "$name"
   pids="$(slot_pids "$name" | tr '\n' ' ')"
   if [[ -z "${pids// }" ]]; then say "槽位 $name 没在跑"; return 0; fi
   (( DRY )) && { say "（dry-run）会 kill $pids"; return 0; }
@@ -278,7 +296,15 @@ cmd_stop() {
 }
 
 cmd_rm() {
-  local name="$1" d; d="$(slot_dir "$name")"
+  local name="$1" d
+  require_slot "$name"
+  d="$(slot_dir "$name")"
+  # 二次保护：要删的目录必须正好在 $SLOTS 下，且不能是 $SLOTS 本身
+  case "$d" in
+    "$SLOTS"/*) ;;
+    *) die "路径异常，拒绝删除：$d" ;;
+  esac
+  [[ "$d" != "$SLOTS" ]] || die "路径异常，拒绝删除槽位根目录"
   [[ -d "$d" ]] || die "槽位不存在：$name"
   [[ -n "$(slot_pids "$name" | head -1)" ]] && die "槽位 $name 还在运行，先 stop"
   (( DRY )) && { say "（dry-run）会删除 $d"; return 0; }

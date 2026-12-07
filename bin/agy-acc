@@ -46,9 +46,17 @@ SLOTS="$AGSW_HOME/slots"
 RUNTIME="${GACC_RUNTIME:-$ROOT/runtime}"
 LOCAL_ENV="${GACC_LOCAL_ENV:-$ROOT/etc/agy-acc.env}"
 # 只认 KEY=VALUE，不 source，避免本地文件里的代码被执行；同名环境变量优先。
+# 用 `|| [[ -n "$line" ]]`：文件末行没换行时 read 返回非 0，不加就会静默丢最后一行。
 if [[ -f "$LOCAL_ENV" ]]; then
-  while IFS='=' read -r _k _v; do
+  while IFS= read -r _line || [[ -n "$_line" ]]; do
+    _line="${_line%$'\r'}"                      # Windows 换行
+    [[ "$_line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$_line" == *=* ]] || continue
+    _k="${_line%%=*}"; _v="${_line#*=}"
+    _k="${_k#export }"; _k="${_k//[[:space:]]/}"
     [[ "$_k" =~ ^[A-Z_][A-Z0-9_]*$ ]] || continue
+    _v="${_v#\"}"; _v="${_v%\"}"                # 成对/不成对的双引号都削掉一层
+    _v="${_v#\'}"; _v="${_v%\'}"
     [[ -n "${!_k:-}" ]] && continue
     export "$_k=$_v"
   done < "$LOCAL_ENV"
@@ -83,9 +91,10 @@ usage() {
 slot_dir() { printf '%s/%s' "$SLOTS" "$1"; }
 
 # 账户号 -> runtime/accNN（两位补零）。gacc 的 relay.port 由 relay 进程写。
+# `10#` 必须加：printf %02d 会把 08/09 当八进制，直接报 invalid octal number 退出。
 acc_dir() {
   local n="$1"
-  printf '%s/acc%02d' "$RUNTIME" "$n"
+  printf '%s/acc%02d' "$RUNTIME" "$((10#$n))"
 }
 
 relay_port() {  # $1=槽位名  $2=账户号（可空）
@@ -166,12 +175,15 @@ cmd_list() {
 
 # 填充 SLOT_ENV_ARGS：三条 exec 路径共用一份，避免各写一遍漂移。
 build_slot_env() {  # $1=槽位名
-  local name="$1" d acc port url
+  local name="$1" d acc port url spec
   d="$(slot_dir "$name")"
   acc="${GACC_ACC:-$name}"
   [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
   port="$(relay_port "$name" "$acc")"
   SLOT_ENV_ARGS=(
+    # 先清掉外层可能继承的代理变量：在槽位 A 的 shell 里启槽位 B 时，
+    # 不 unset 就会让 B 走 A 的出口（或宿主机代理）。
+    -u ALL_PROXY -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u http_proxy -u https_proxy
     "HOME=$d/home"
     "XDG_CONFIG_HOME=$d/home/.config"
     "XDG_CACHE_HOME=$d/cache"
@@ -181,6 +193,17 @@ build_slot_env() {  # $1=槽位名
   )
   if [[ -n "$port" ]]; then
     url="$SCHEME://127.0.0.1:$port"
+  else
+    # 没有本地中继时，别静默裸奔：把账户自己配的代理交给 agy。
+    # Go 原生支持 socks5 用户名密码，所以带凭据的直接给原始 URL 也行（不带 @ 的更不用说）。
+    spec="$(cat "$ROOT/profiles/acc$(printf '%02d' "$acc")/proxy.conf" 2>/dev/null || true)"
+    if [[ -n "$spec" && "$spec" != direct ]]; then
+      url="$spec"
+      # agy 的 net/http 只认 socks5，不认 socks5h
+      [[ "$url" == socks5h://* ]] && url="socks5://${url#socks5h://}"
+    fi
+  fi
+  if [[ -n "${url:-}" ]]; then
     SLOT_ENV_ARGS+=(
       "ALL_PROXY=$url" "HTTP_PROXY=$url" "HTTPS_PROXY=$url"
       "all_proxy=$url" "http_proxy=$url" "https_proxy=$url"
@@ -336,10 +359,19 @@ def parse_env(file):
             continue
         key, val = line.split("=", 1)
         key, val = key.strip(), val.lstrip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
-            val = val[1:-1]
-        elif " #" in val:
-            val = val.split(" #", 1)[0].rstrip()
+        # 引号值里可以有 ` #`，所以先按引号取，再考虑注释；顺序反过来会把
+        # RANCHER_TOKEN="abc" # prod 解析成带引号的 `"abc"`（引号被当成 token 的一部分）。
+        if val[:1] in ("'", '"'):
+            q = val[0]
+            end = val.find(q, 1)
+            val = val[1:end] if end != -1 else val[1:]
+        else:
+            cut = len(val)
+            for sep in (" #", "\t#"):
+                i = val.find(sep)
+                if i != -1:
+                    cut = min(cut, i)
+            val = val[:cut].rstrip()
         if key:
             out[key] = val
     return out
@@ -401,13 +433,28 @@ def walk(node):
 
 
 rendered = walk(doc)
+SENSITIVE = re.compile(r"token|secret|key|password|auth|credential", re.I)
+
+
+def redact_servers(node):
+    """headers 和 env 都可能放密钥（stdio 型 MCP 用 env 传 API_KEY）。"""
+    servers = node.get("mcpServers") if isinstance(node, dict) else None
+    if not isinstance(servers, dict):
+        return
+    for server in servers.values():
+        if not isinstance(server, dict):
+            continue
+        for field in ("headers", "env"):
+            bag = server.get(field)
+            if not isinstance(bag, dict):
+                continue
+            for key in bag:
+                if SENSITIVE.search(key):
+                    bag[key] = "***REDACTED***"
+
+
 if redact:
-    for server in rendered["mcpServers"].values():
-        headers = server.get("headers")
-        if isinstance(headers, dict):
-            for key in headers:
-                if re.search(r"token|secret|key|password|auth|credential", key, re.I):
-                    headers[key] = "***REDACTED***"
+    redact_servers(rendered)
 
 sys.stdout.write(json.dumps(rendered, indent=2, ensure_ascii=False) + "\n")
 PY
@@ -488,12 +535,17 @@ try:
     doc = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception as exc:  # noqa: BLE001 - report and let the caller decide
     sys.exit(f"不是合法 JSON：{exc}")
+SENSITIVE = re.compile(r"token|secret|key|password|auth|credential", re.I)
 for server in (doc.get("mcpServers") or {}).values():
-    headers = server.get("headers")
-    if isinstance(headers, dict):
-        for key in headers:
-            if re.search(r"token|secret|key|password|auth|credential", key, re.I):
-                headers[key] = "***REDACTED***"
+    if not isinstance(server, dict):
+        continue
+    for field in ("headers", "env"):
+        bag = server.get(field)
+        if not isinstance(bag, dict):
+            continue
+        for key in bag:
+            if SENSITIVE.search(key):
+                bag[key] = "***REDACTED***"
 sys.stdout.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 PY
 }
@@ -653,7 +705,9 @@ cmd_run() {  # $1=槽位名  其余=agy 参数
       info "槽位 $name 已有 ${per} 个 agy 在跑，排队最多 ${lock_wait}s（AGY_SLOT_LOCK_PER_SLOT 可调）"
       lockf="$d/.agy.lock"
       if ! flock -o -w "$lock_wait" "$lockf" true 2>/dev/null; then
-        die "槽位 $name 忙（${per} 并发已满）；等它结束，或调 AGY_SLOT_LOCK_PER_SLOT / 换槽位"
+        # 退出码 75（EX_TEMPFAIL）让上层插件能把它识别成「槽位忙」而不是笼统的进程失败
+        printf '\033[31m✘ %s\033[0m\n' "槽位 $name 忙（${per} 并发已满）；等它结束，或调 AGY_SLOT_LOCK_PER_SLOT / 换槽位" >&2
+        exit 75
       fi
     fi
     exec flock -o -w "$lock_wait" "$lockf" env "${SLOT_ENV_ARGS[@]+"${SLOT_ENV_ARGS[@]}"}" "$bin" "$@"
@@ -672,7 +726,9 @@ SLOT="${AGY_SLOT:-}"   # 插件形态：command=agy-acc + env={AGY_SLOT:N}
 ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --gacc)  GACC_ACC="${2:?--gacc 后面要跟账户号}"; shift 2 ;;
+    --gacc)  GACC_ACC="${2:?--gacc 后面要跟账户号}"
+             [[ "$GACC_ACC" =~ ^[0-9]+$ ]] || die "--gacc 必须是数字账户号：$GACC_ACC"
+             shift 2 ;;
     --check) MODE=check; shift ;;
     --env)   MODE=penv;  shift ;;
     --shell) MODE=shell; shift ;;
