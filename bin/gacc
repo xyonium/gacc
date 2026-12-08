@@ -556,9 +556,9 @@ cmd_doctor() {  # $1=account
   dip=""
   for _dtry in 1 2 3; do
     if [[ -z "$spec" || "$spec" == direct ]]; then
-      dip+="$(curl_direct -sS -m 10 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
+      dip+="$(curl_direct -sS -m 10 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true)"$'\n' || true
     else
-      dip+="$(curl_via_proxy "$spec" -sS -m 12 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
+      dip+="$(curl_via_proxy "$spec" -sS -m 12 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' || true)"$'\n' || true
     fi
   done
   duniq="$(printf '%s' "$dip" | grep . | sort -u | paste -sd' ' || true)"
