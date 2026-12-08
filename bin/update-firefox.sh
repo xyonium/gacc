@@ -166,7 +166,7 @@ if running; then
     for prof in "$ROOT"/profiles/acc*; do
       [[ -d "$prof" ]] || continue
       n="$(basename "$prof" | sed 's/^acc0*//')"
-      "$ROOT/bin/gacc" "$n" --stop >/dev/null 2>&1 || true
+      "$ROOT/bin/gacc" "$n" --stop 9>&- >/dev/null 2>&1 || true
     done
     sleep 2
     running && die "还有 Firefox 没关掉，请手动关闭后重试"
@@ -185,7 +185,9 @@ if (( AUTO )) && [[ -z "$DL_PROXY" ]]; then
     spec="$(cat "$prof/proxy.conf" 2>/dev/null || true)"
     [[ "$spec" == *@* ]] || continue          # 只有带凭据的才需要我们起中继
     n="$(basename "$prof" | sed 's/^acc0*//')"
-    "$ROOT/bin/gacc" "$n" --relay >/dev/null 2>&1 || continue
+    # 9>&- 必须加：--relay 会用 setsid 拉起常驻中继，它会继承 fd 9 把
+    # .ff-update.lock 永久占住，之后 --check/--rollback/部署全部被拒
+    "$ROOT/bin/gacc" "$n" --relay 9>&- >/dev/null 2>&1 || continue
     p="$(cat "$ROOT/runtime/acc$(printf '%02d' "$n")/relay.port" 2>/dev/null || true)"
     [[ -n "$p" ]] || continue
     if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then

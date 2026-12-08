@@ -129,6 +129,7 @@ resolve_url() {
 # 默认「校验不了就不装」；--sha256 直接给可信哈希（不降级）；--allow-unverified 才是降级；
 # 哈希不匹配永远失败（--allow-unverified 也不会放行）。
 VERIFIED=0
+VERIFY_FAIL_KIND=""; VERIFY_REASON=""
 verify_tarball() {  # $1=url $2=file；成功 0，失败 1（原因已打印）
   local url="$1" file="$2" clean base sums_src sums rel want got cand bn reason
   bn="$(basename "$file")"; bn="${bn%.part}"
@@ -188,6 +189,7 @@ verify_tarball() {  # $1=url $2=file；成功 0，失败 1（原因已打印）
         warn "【安全警告】$reason —— 按 --allow-unverified 跳过 SHA256 校验，将安装未校验的浏览器"
         return 0
       fi
+      VERIFY_FAIL_KIND="unavailable"; VERIFY_REASON="$reason"
       warn "$reason。可用 --sha256 <64位hex> 指定官方哈希，或确认来源可信后加 --allow-unverified"
       return 1
     fi
@@ -201,6 +203,7 @@ verify_tarball() {  # $1=url $2=file；成功 0，失败 1（原因已打印）
     VERIFIED=1
     return 0
   fi
+  VERIFY_FAIL_KIND="mismatch"
   warn "SHA256 不匹配！期望 ${want:0:16}…，实际 ${got:0:16}…（--allow-unverified 也不会放行）"
   return 1
 }
@@ -271,9 +274,11 @@ else
   if [[ -s "$TARBALL" ]]; then
     if verify_tarball "$URL" "$TARBALL"; then
       ok "压缩包已存在且校验通过，跳过下载"
-    else
-      warn "缓存的压缩包校验不通过，删除后重新下载"
+    elif [[ "$VERIFY_FAIL_KIND" == "mismatch" ]]; then
+      warn "缓存的压缩包哈希不匹配，删除后重新下载"
       rm -f "$TARBALL"
+    else
+      die "无法校验已缓存的压缩包（$VERIFY_REASON）。网络恢复后重试，或用 --sha256 <64位hex>"
     fi
   fi
 
@@ -322,7 +327,11 @@ else
   mkdir -p "$STAGE/firefox/distribution"
   rm -f "$STAGE/firefox/distribution/policies.json"
 
+  # 运行中的 Firefox 会按需从磁盘加载 omni.ja / .so，替换中途容易崩标签页
   if [[ -e "$DIR/firefox" || -L "$DIR/firefox" ]]; then
+    if ps -eo comm= 2>/dev/null | grep -qxE 'firefox|firefox-bin'; then
+      die "还有 Firefox 在运行，先全部关掉再重装（./bin/gacc N --stop）"
+    fi
     OLD="$DIR/.firefox.old.$$"
     [[ ! -e "$OLD" && ! -L "$OLD" ]] || die "备份路径已存在：$OLD（上次残留？先手工确认再删）"
     mv -T "$DIR/firefox" "$OLD" || die "移走旧目录失败（$DIR/firefox 还在，未替换）"
@@ -402,59 +411,17 @@ mkdir -p "$DIR/etc" "$DIR/bin" "$DIR/profiles"
 
 # 4.1 profile 硬化模板（沙箱开关按本机情况决定）
 TMPL="$DIR/etc/user.js.tmpl"
-cat > "$TMPL" <<'TMPL_EOF'
-// ============================================================
-// gacc profile 硬化模板 —— 由 bin/gacc 每次启动时渲染成 user.js
-// 改这里，不要改 profiles/*/user.js（会被覆盖）
-// 占位符：@PROXY@ @PERSONA@ @SANDBOX@ 由 gacc 生成
-// ============================================================
-
-// ---------- 代理（每个 profile 独立，Firefox 原生支持） ----------
-@PROXY@
-
-// ---------- 指纹人设（每账户不同，见 gacc <n> --fp） ----------
-@PERSONA@
-
-// ---------- 沙箱（仅在环境不支持时才会写入） ----------
-@SANDBOX@
-
-// ---------- WebRTC / DNS 泄漏防护 ----------
-user_pref("media.peerconnection.ice.proxy_only", true);
-user_pref("media.peerconnection.enabled", false);        // 要用 Google Meet 就改 true
-user_pref("media.peerconnection.ice.default_address_only", true);
-user_pref("network.dns.disablePrefetch", true);
-user_pref("network.prefetch-next", false);
-user_pref("network.predictor.enabled", false);
-user_pref("network.http.speculative-parallel-limit", 0);
-user_pref("network.captive-portal-service.enabled", false);
-user_pref("network.connectivity-service.enabled", false);
-user_pref("browser.search.suggest.enabled", false);
-
-// ---------- 关掉 Firefox 自己的遥测 / 实验 / 账号同步 ----------
-user_pref("toolkit.telemetry.enabled", false);
-user_pref("toolkit.telemetry.unified", false);
-user_pref("toolkit.telemetry.archive.enabled", false);
-user_pref("toolkit.telemetry.server", "data:,");
-user_pref("datareporting.healthreport.uploadEnabled", false);
-user_pref("datareporting.policy.dataSubmissionEnabled", false);
-user_pref("app.shield.optoutstudies.enabled", false);
-user_pref("app.normandy.enabled", false);
-user_pref("browser.ping-centre.telemetry", false);
-user_pref("browser.discovery.enabled", false);
-user_pref("browser.newtabpage.activity-stream.feeds.telemetry", false);
-user_pref("browser.newtabpage.activity-stream.telemetry", false);
-user_pref("identity.fxaccounts.enabled", false);              // 无 Mozilla 账号 / 云同步
-user_pref("extensions.pocket.enabled", false);
-user_pref("browser.messaging-system.whatsNewPanel.enabled", false);
-
-// ---------- 启动行为：恢复上次会话，每个账户的标签页自动回来 ----------
-user_pref("browser.startup.page", 3);
-user_pref("browser.sessionstore.resume_from_crash", true);
-user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.aboutConfig.showWarning", false);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-TMPL_EOF
-ok "etc/user.js.tmpl"
+# 单一实现源：以前这里内嵌一份旧模板（关 WebRTC、无代理也强制 ice.proxy_only、
+# 缺 app.update.* 锁），重跑部署会把它写回去，等于把指纹改回"异常环境"。
+[[ -f "$SCRIPT_DIR/etc/user.js.tmpl" ]] || die "缺少 etc/user.js.tmpl（部署要从仓库根目录跑）"
+mkdir -p "$DIR/etc"
+if [[ "$SCRIPT_DIR/etc/user.js.tmpl" -ef "$TMPL" ]]; then
+  ok "etc/user.js.tmpl（就地部署，未复制）"
+else
+  cp "$SCRIPT_DIR/etc/user.js.tmpl" "$TMPL"
+  chmod 644 "$TMPL" 2>/dev/null || true
+  ok "etc/user.js.tmpl"
+fi
 
 # 4.2 企业策略：强装 Multi-Account Containers + 关遥测
 # 故意不生成 policies.json：企业策略会让 Firefox 在搜索 URL 里带 channel=entpr，
@@ -480,17 +447,26 @@ fi
 for f in gen-fonts.sh install-shortcuts.sh agsw install-antigravity.sh agy-acc \
          assign-proxies.sh socks-relay.py update-firefox.sh; do
   if [[ -f "$SCRIPT_DIR/bin/$f" ]]; then
-    cp "$SCRIPT_DIR/bin/$f" "$DIR/bin/$f"
-    chmod +x "$DIR/bin/$f"
-    ok "bin/$f"
+    if [[ "$SCRIPT_DIR/bin/$f" -ef "$DIR/bin/$f" ]]; then
+      chmod +x "$DIR/bin/$f"
+      ok "bin/$f（就地部署，未复制）"
+    else
+      cp "$SCRIPT_DIR/bin/$f" "$DIR/bin/$f"
+      chmod +x "$DIR/bin/$f"
+      ok "bin/$f"
+    fi
   fi
 done
 
 # agy 的 MCP 样例：agy-acc mcp init 从这里复制，缺了就只能手工造模板
 for f in agy-mcp.example.json agy-mcp.env.example; do
   if [[ -f "$SCRIPT_DIR/etc/$f" ]]; then
-    cp "$SCRIPT_DIR/etc/$f" "$DIR/etc/$f"
-    ok "etc/$f"
+    if [[ "$SCRIPT_DIR/etc/$f" -ef "$DIR/etc/$f" ]]; then
+      ok "etc/$f（就地部署，未复制）"
+    else
+      cp "$SCRIPT_DIR/etc/$f" "$DIR/etc/$f"
+      ok "etc/$f"
+    fi
   fi
 done
 
@@ -517,7 +493,9 @@ for i in $(seq 1 "$ACCOUNTS"); do
   if [[ -f "$pdir/proxy.conf" ]]; then
     spec="$(cat "$pdir/proxy.conf")"
     ASSIGNED+=("$(printf 'acc%02d' "$i")  $spec  （沿用已有）")
-    printf '    %s  →  %s  （沿用已有，不覆盖）\n' "$(printf 'acc%02d' "$i")" "$spec"
+    masked="${spec%%://*}://"
+    if [[ "$spec" == *@* ]]; then masked+="***@${spec##*@}"; else masked="$spec"; fi
+    printf '    %s  →  %s  （沿用已有，不覆盖）\n' "$(printf 'acc%02d' "$i")" "$masked"
   else
     printf '%s\n' "$spec" > "$pdir/proxy.conf"
     ASSIGNED+=("$(printf 'acc%02d' "$i")  $spec")

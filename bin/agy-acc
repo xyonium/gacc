@@ -173,9 +173,26 @@ cmd_list() {
   done
 }
 
+# 槽位的出口 URL：优先本地中继；没有中继就用该账户自己的 proxy.conf
+# （http 或免认证 socks5——这时 gacc 不会起中继，但出口仍然应该是这个代理）。
+slot_proxy_url() {  # $1=槽位名 $2=账户号（可空）
+  local name="$1" acc="${2:-}" port spec
+  port="$(relay_port "$name" "$acc")"
+  if [[ -n "$port" ]]; then
+    printf '%s://127.0.0.1:%s' "$SCHEME" "$port"
+    return 0
+  fi
+  [[ -n "$acc" && "$acc" =~ ^[0-9]+$ ]] || return 0
+  spec="$(cat "$ROOT/profiles/acc$(printf '%02d' "$((10#$acc))")/proxy.conf" 2>/dev/null || true)"
+  [[ -n "$spec" && "$spec" != direct ]] || return 0
+  # agy 的 net/http 只认 socks5，不认 socks5h
+  [[ "$spec" == socks5h://* ]] && spec="socks5://${spec#socks5h://}"
+  printf '%s' "$spec"
+}
+
 # 填充 SLOT_ENV_ARGS：三条 exec 路径共用一份，避免各写一遍漂移。
 build_slot_env() {  # $1=槽位名
-  local name="$1" d acc port url spec
+  local name="$1" d acc port url
   d="$(slot_dir "$name")"
   acc="${GACC_ACC:-$name}"
   [[ "$acc" =~ ^[0-9]+$ ]] || acc=""
@@ -191,18 +208,7 @@ build_slot_env() {  # $1=槽位名
     "NO_PROXY=$NO_PROXY_VALUE"
     "no_proxy=$NO_PROXY_VALUE"
   )
-  if [[ -n "$port" ]]; then
-    url="$SCHEME://127.0.0.1:$port"
-  else
-    # 没有本地中继时，别静默裸奔：把账户自己配的代理交给 agy。
-    # Go 原生支持 socks5 用户名密码，所以带凭据的直接给原始 URL 也行（不带 @ 的更不用说）。
-    spec="$(cat "$ROOT/profiles/acc$(printf '%02d' "$acc")/proxy.conf" 2>/dev/null || true)"
-    if [[ -n "$spec" && "$spec" != direct ]]; then
-      url="$spec"
-      # agy 的 net/http 只认 socks5，不认 socks5h
-      [[ "$url" == socks5h://* ]] && url="socks5://${url#socks5h://}"
-    fi
-  fi
+  url="$(slot_proxy_url "$name" "$acc")"
   if [[ -n "${url:-}" ]]; then
     SLOT_ENV_ARGS+=(
       "ALL_PROXY=$url" "HTTP_PROXY=$url" "HTTPS_PROXY=$url"
@@ -261,10 +267,14 @@ cmd_env() {  # $1=槽位名
   printf 'XDG_CONFIG_HOME=%s/.config\n' "$d/home"
   printf 'XDG_CACHE_HOME=%s\n' "$d/cache"
   printf 'GSETTINGS_BACKEND=memory\n'
-  if [[ -n "$port" ]]; then
-    printf 'ALL_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
-    printf 'HTTPS_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
-    printf 'HTTP_PROXY=%s://127.0.0.1:%s\n' "$SCHEME" "$port"
+  local url; url="$(slot_proxy_url "$name" "$acc")"
+  if [[ -n "$url" ]]; then
+    printf 'ALL_PROXY=%s\n' "$url"
+    printf 'HTTPS_PROXY=%s\n' "$url"
+    printf 'HTTP_PROXY=%s\n' "$url"
+    printf 'all_proxy=%s\n' "$url"
+    printf 'https_proxy=%s\n' "$url"
+    printf 'http_proxy=%s\n' "$url"
   fi
   printf 'NO_PROXY=%s\n' "$NO_PROXY_VALUE"
 }

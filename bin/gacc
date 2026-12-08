@@ -72,6 +72,12 @@ persona_of()  { printf '%s/persona.conf' "$(prof_of "$1")"; }
 # `curl --proxy socks5://user:pass@host` 会把密码留在 /proc/<pid>/cmdline 里，
 # 同机任何用户都能看到（之前 --doctor / --sync-tz 就是这么泄的）。
 # 先 unset 掉可能继承的代理变量，保证用的是这一条。
+# 直连账户：还要把外层代理变量清掉，否则 --doctor/--sync-tz 会拿到代理出口
+curl_direct() {
+  env -u ALL_PROXY -u all_proxy -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy \
+      curl --noproxy '*' "$@"
+}
+
 curl_via_proxy() {  # $1=spec（可带凭据）  其余=curl 参数
   local spec="$1"; shift
   local p="${spec/socks5:/socks5h:}"
@@ -258,10 +264,12 @@ ensure_relay() {  # $1=acc；成功返回 0（relay.port 已写）
   # agy-acc（它按这个端口给 Antigravity 设 ALL_PROXY），表现为「槽位没网」。
   if ! needs_relay "$spec"; then
     if [[ -f "$pidf" || -f "$rt/relay.port" ]]; then
-      echo "! 账户 $acc 已不需要中继，清理残留中继" >&2
-      kill_relay "$acc"
+      # 浏览器只在启动时读 user.js，现在仍连着这条中继；先杀等于当场断网。
       if [[ -n "$(pids_of_profile "$prof" | head -1)" ]]; then
-        echo "  ⚠ 该账户浏览器还在跑，仍指向旧中继 —— 重启浏览器后新配置才生效" >&2
+        echo "  ⚠ 账户 $acc 的浏览器还在跑，暂保留旧中继；--stop 或重启后自动清理" >&2
+      else
+        echo "! 账户 $acc 已不需要中继，清理残留中继" >&2
+        kill_relay "$acc"
       fi
     fi
     return 0
@@ -293,6 +301,7 @@ ensure_relay() {  # $1=acc；成功返回 0（relay.port 已写）
   export SOCKS_RELAY_USER="$u" SOCKS_RELAY_PASS="$pw"
   setsid --fork nohup python3 "$ROOT/bin/socks-relay.py" --listen "127.0.0.1:$port" \
     --upstream "$hp" --pidfile "$pidf" >"$rlog" 2>&1 </dev/null
+  unset SOCKS_RELAY_USER SOCKS_RELAY_PASS   # 别让凭据跟着进 Firefox 的 environ
 
   local ok=0
   for ((i=0; i<50; i++)); do
@@ -319,6 +328,17 @@ kill_relay() {  # $1=acc
   while read -r pid; do
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
   done < <(ps -eo pid=,comm=,args= 2>/dev/null | awk -v p="127.0.0.1:$port" '$2=="python3" && /socks-relay/ && index($0,p) {print $1}')
+
+  # 等端口真正释放：紧接着会在同一端口起新中继，旧进程晚几毫秒退出就 EADDRINUSE
+  local i
+  for ((i=0; i<40; i++)); do
+    relay_pid_is_ours "$pidf" || { port_listening "$port" || break; }
+    sleep 0.05
+  done
+  if relay_pid_is_ours "$pidf"; then
+    kill -9 "$(cat "$pidf")" 2>/dev/null || true
+    sleep 0.1
+  fi
   rm -f "$pidf" "$rt/relay.port" "$rt/relay.spec"
 }
 
@@ -472,8 +492,8 @@ cmd_fp() {  # $1=account
 cmd_sync_tz() {
   local spec info tz
   spec="$(cat "$PROF/proxy.conf" 2>/dev/null || echo direct)"
-  if [[ "$spec" == direct ]]; then
-    info="$(curl -sS -m 12 https://ipinfo.io/json 2>/dev/null || true)"
+  if [[ -z "$spec" || "$spec" == direct ]]; then
+    info="$(curl_direct -sS -m 12 https://ipinfo.io/json 2>/dev/null || true)"
   else
     info="$(curl_via_proxy "$spec" -sS -m 15 https://ipinfo.io/json 2>/dev/null || true)"
   fi
@@ -522,7 +542,7 @@ cmd_doctor() {  # $1=account
   echo "  profile : $prof"
   echo "  代理    : $(mask_spec "$spec")"
   relay_status_line "$acc"
-  if [[ "$spec" != "direct" ]]; then
+  if [[ -n "$spec" && "$spec" != "direct" ]]; then
     rest="${spec#*://}"; host="${rest%:*}"; port="${rest##*:}"
     printf '  连通性  : '
     curl_via_proxy "$spec" -sS -m 8 -o /dev/null -w "HTTP %{http_code} (%{time_total}s)\n" \
@@ -535,8 +555,8 @@ cmd_doctor() {  # $1=account
   local dip duniq
   dip=""
   for _dtry in 1 2 3; do
-    if [[ "$spec" == direct ]]; then
-      dip+="$(curl -sS -m 10 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
+    if [[ -z "$spec" || "$spec" == direct ]]; then
+      dip+="$(curl_direct -sS -m 10 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
     else
       dip+="$(curl_via_proxy "$spec" -sS -m 12 https://chatgpt.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p')"$'\n'
     fi
