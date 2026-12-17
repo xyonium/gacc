@@ -41,6 +41,37 @@ ANTIGRAVITY_DIR=~/apps/ag ./bin/install-antigravity.sh   # 换位置
 **不要用第三方 APT 源**（社区确实有打包好的源）：这套工具的价值在「环境可控」，
 为它引入第三方签名源等于把信任链交出去。官方 tarball 解压即用，一样的体积。
 
+## 升级 Antigravity GUI / agy CLI
+
+GUI 和 agy CLI 跟便携版 Firefox 一样都不归 apt/snap 管。统一用
+`./bin/update-gacc.sh` 升级（一个脚本、一个桌面图标「Update gacc」同时升三套）：
+
+```bash
+./bin/update-gacc.sh --check          # Firefox / GUI / agy CLI 当前 vs 最新
+./bin/update-gacc.sh --auto           # 先关 Firefox 和所有 agsw 槽位，再升级
+./bin/update-gacc.sh --only gui,agy   # 只升其中几个（ff / gui / agy）
+./bin/update-gacc.sh --rollback       # 回滚到 .prev
+./bin/update-gacc.sh --make-shortcut  # 桌面「Update gacc」图标（替代 Update Firefox）
+```
+
+- **GUI**：当前版本读 `resources/app.asar` 里的 `package.json.version`；最新版从
+  <https://antigravity.google/download> 解析 `antigravity-hub/<build>/linux-x64/Antigravity.tar.gz`。
+  官方不提供 tarball 的 SHA256 清单，脚本用 GCS 对象的 size + CRC32C（`x-goog-hash`）校验；
+  解压后核对 `app.asar` 版本，再整体替换 `Antigravity-x64`（旧目录留作 `.prev`）。
+  新版 tar 里的 `chrome-sandbox` 是普通 0755 文件，脚本会把旧目录里 `root:root 4755`
+  的那份搬进新目录，避免升级后沙箱失效；若二进制内容有变会提示用 sudo 重设。
+- **agy CLI**：版本来自 `agy --version`；最新版和 SHA512 来自官方自动更新 manifest
+  (`.../manifests/linux_amd64.json`)；下载 tar.gz 校验 SHA512、核对版本后原子替换
+  `~/.local/bin/agy`，旧文件留作 `agy.prev`。
+- GUI 内置的 electron-updater 只跟 AppImage/deb 的 manifest 匹配，对 tarball 安装不适用，
+  所以不要依赖它的「检查更新」。
+
+> agy 1.5.26 修了磁盘满时写 `transcript*.jsonl` 失败留下截断 JSON 碎片的问题，
+> 1.5.31 降低了写放大；最新 1.5.32（2026-12-16）。多个槽位共用同一个 `agy` 二进制，
+> 因此 `agy-acc` 给槽位默认注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（agy 只认字面量
+> `true`，设 `1`/`TRUE` 无效），由 `update-gacc.sh` 统一升级；要恢复 agy 自更新请显式设
+> `AGY_CLI_DISABLE_AUTO_UPDATE=false`。
+
 ## 让登录弹窗进指定 profile
 
 ```bash

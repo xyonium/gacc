@@ -32,6 +32,7 @@ backup*.tar.gz
 
 # 升级/部署的临时目录与锁（放仓库里是为了和 firefox/ 同一文件系统）
 .ff-update.lock
+.gacc-update.lock
 .ff-update.*/
 .firefox.stage.*/
 .firefox.old.*/

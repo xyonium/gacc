@@ -191,31 +191,50 @@ WSLg 的「开始菜单」只收录 `/usr/share/applications` 里的**系统级*
 
 Windows 的 `.lnk` 同理：按 `Arguments` 里的 `-e <path>/gacc <N>` 判重，`--force` 也生效。
 
-### 升级 Firefox（便携版，不归 apt/snap 管）
+### 一键升级：Firefox + Antigravity GUI + agy CLI
+
+gacc 管着三套各自独立的运行时，都不归 apt/snap 管。用**一个脚本、一个桌面图标**
+「Update gacc」统一升级：
 
 ```bash
-./bin/update-firefox.sh --check        # 看当前 vs 最新
-./bin/update-firefox.sh --dry-run      # 下载+校验+解压+验版本，不替换
-./bin/update-firefox.sh                # 真正替换（旧目录留作 firefox.prev）
-./bin/update-firefox.sh --rollback     # 回滚
-./bin/update-firefox.sh --proxy socks5h://127.0.0.1:21001   # 下载慢时走代理
-./bin/update-firefox.sh --make-shortcut  # 生成桌面「Update Firefox」一键升级图标
-./bin/update-firefox.sh --auto           # 自动关浏览器 + 自动挑中继当下载代理
+./bin/update-gacc.sh --check          # 三套组件的当前版本 vs 最新（只看，不改）
+./bin/update-gacc.sh --dry-run        # 下载+校验+解压+验版本，不替换
+./bin/update-gacc.sh --auto           # 一键升级全部：先关 Firefox / Antigravity 槽位
+./bin/update-gacc.sh --only gui,agy   # 只升指定组件（ff / gui / agy，逗号分隔）
+./bin/update-gacc.sh --rollback       # 回滚到上一版（有 .prev 的组件）
+./bin/update-gacc.sh --proxy socks5h://127.0.0.1:21001   # 下载慢时走代理
+./bin/update-gacc.sh --make-shortcut  # 生成桌面「Update gacc」统一升级图标
 ```
 
-`--auto` 会先关掉所有账户（标签页有会话恢复），再挑一个正在监听的中继做下载代理，
-然后走完整流程。桌面上的「Update Firefox」图标就是跑 `--auto`。
+桌面上的「Update gacc」图标就是跑 `--auto`。`--make-shortcut` 会覆盖旧的
+`Update Firefox.lnk` / `update-firefox.desktop`（后者会被删掉，只留统一入口）。
+`./bin/update-firefox.sh` 仍然保留，专管 Firefox；`--make-shortcut` 已转调统一入口。
 
-用的是 Mozilla 官方便携 tarball，**apt / snap 都管不到**（Ubuntu 22.04 的
-`apt install firefox` 只是 snap 转换包）。升级只替换 `firefox/` 目录，
-`profiles/` 与登录态完全不受影响。
+| 组件 | 位置 | 最新版来源 | 校验 | 回滚点 |
+|---|---|---|---|---|
+| Firefox 便携版 | `firefox/` | Mozilla `firefox_versions.json` | 官方 `SHA256SUMS` | `firefox.prev/` |
+| Antigravity GUI | `~/opt/antigravity/Antigravity-x64` | 官网下载页解析出的 tarball | GCS 元数据的 size + CRC32C | `Antigravity-x64.prev/` |
+| agy CLI | `~/.local/bin/agy` | 官方自动更新 manifest | manifest 里的 SHA512 | `~/.local/bin/agy.prev` |
 
-脚本会：从 `product-details.mozilla.org` 取最新版本号 → 下载对应 tarball →
-按 Mozilla 发布的 `SHA256SUMS` 校验 → 解压并核对 `application.ini` 版本 → 原子替换。
+Firefox 部分直接委托 `./bin/update-firefox.sh`（Mozilla 官方便携 tarball，
+`apt / snap` 管不到；Ubuntu 22.04 的 `apt install firefox` 只是 snap 转换包）。
+升级只替换 `firefox/` 目录，`profiles/` 与登录态完全不受影响。
 
-升级前必须关掉所有浏览器实例（多个账户共用同一份二进制）。
+`--auto` 会先关掉所有浏览器（标签页有会话恢复）和 Antigravity 槽位，再挑一个
+正在监听的中继做下载代理，然后走完整流程；下载期间又有人启动程序会拒绝替换。
+GUI 的 `chrome-sandbox` 需要 `root:root 4755`，升级时会把旧目录里那份保留进新目录
+（官方 tarball 里是不带 setuid 的普通文件），所以一般不需要再 sudo；若新版 helper
+内容有变化，脚本会提示 `sudo chown root:root` + `chmod 4755` 换新的。
 
-**为什么默认关掉自动更新**：`user.js` 里 `app.update.auto/enabled=false`。
+**agy 写盘 bug 与自更新**：agy 1.5.26 修了「磁盘满时写 `transcript*.jsonl` 失败留下
+截断 JSON 碎片、污染后续记录和 `/fork`」的问题，1.5.31 又降了磁盘写放大；
+当前最新是 1.5.32（2026-12-16 发布）。`agy-acc` 现在默认给槽位带上
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`：因为多个槽位共用同一个 `agy` 二进制，
+让它自己后台换文件会绕过统一的版本管理和回滚点。升级统一走 `update-gacc.sh`；
+要恢复 agy 自更新，显式设 `AGY_CLI_DISABLE_AUTO_UPDATE=false`（agy 只认字面量
+`true` 才禁用，设成 `1`/`TRUE` 实测无效，脚本里已归一到 `true`）。
+
+**为什么 Firefox 默认关掉自动更新**：`user.js` 里 `app.update.auto/enabled=false`。
 因为所有账户共用一份 `firefox/`，任何一个 profile 触发自更新都会在别的实例运行时
 替换二进制；而且升级会改变 UA，属于"该由你决定何时变"的事情。
 
@@ -247,6 +266,8 @@ Windows 的 `.lnk` 同理：按 `Arguments` 里的 `-e <path>/gacc <N>` 判重�
 | `./bin/gacc list` | 列出所有账户 |
 | `./bin/gen-fonts.sh <N> --show` | 重新生成字体子集并打印可见家族 |
 | `./bin/install-shortcuts.sh --accounts "1 2 3" --with-fonts` | 生成开始菜单 + 桌面快捷方式 |
+| `./bin/update-gacc.sh --check` | 查看 Firefox / Antigravity GUI / agy CLI 三套版本 |
+| `./bin/update-gacc.sh --auto` | 一键升级三套组件（先关闭运行中的程序） |
 
 ## 每账户的策略
 
@@ -355,6 +376,8 @@ gacc/
 ├── bin/gacc                  启动器
 ├── bin/gen-fonts.sh          字体子集生成
 ├── bin/install-shortcuts.sh  开始菜单 / 桌面快捷方式
+├── bin/update-gacc.sh        一键升级 Firefox + Antigravity GUI + agy CLI
+├── bin/update-firefox.sh     便携版 Firefox 升级器（被 update-gacc.sh 调用）
 ├── etc/user.js.tmpl          prefs 模板（@PROXY@ / @PERSONA@ / @SANDBOX@）
 ├── etc/user.js.tmpl          指纹 + 隐私 prefs 模板（不用企业策略）
 ├── deploy-gacc.sh            一键部署

@@ -67,47 +67,13 @@ latest_version() {
 running() { ps -eo comm= 2>/dev/null | grep -qx 'firefox' || ps -eo comm= 2>/dev/null | grep -qx 'firefox-bin'; }
 
 
-# 生成「一键升级」入口：Linux .desktop + Windows 桌面 .lnk
+# 生成「一键升级」入口：统一委托给 update-gacc.sh（一个图标升三套组件：
+# Firefox + Antigravity GUI + agy CLI）
 make_shortcut() {
-  local d="$HOME/.local/share/applications"
-  mkdir -p "$d" 2>/dev/null || true
-  if cat > "$d/update-firefox.desktop" <<DESK 2>/dev/null
-[Desktop Entry]
-Type=Application
-Name=升级 Firefox
-Comment=下载并校验最新便携版 Firefox（会先关闭所有账户）
-Exec=$ROOT/bin/update-firefox.sh --auto
-Icon=firefox
-Terminal=true
-Categories=System;
-DESK
-  then
-    ok "Linux 入口：$d/update-firefox.desktop（跑起来会开终端窗口）"
+  if [[ -x "$ROOT/bin/update-gacc.sh" ]]; then
+    "$ROOT/bin/update-gacc.sh" --make-shortcut
   else
-    warn "写不进 $d（权限？），跳过 Linux 入口"
-  fi
-  if command -v powershell.exe >/dev/null 2>&1; then
-    local ps; ps="$(mktemp --suffix=.ps1)"
-    printf '\xef\xbb\xbf' > "$ps"
-    cat >> "$ps" <<'PSEOF'
-$desktop = [Environment]::GetFolderPath('Desktop')
-$wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
-$sh = New-Object -ComObject WScript.Shell
-$lnk = Join-Path $desktop 'Update Firefox.lnk'
-$s = $sh.CreateShortcut($lnk)
-$s.TargetPath = $wsl
-$s.Arguments = '-d Ubuntu -e __FF_UPDATE__ --auto'
-$s.WorkingDirectory = $env:USERPROFILE
-$s.IconLocation = "$env:SystemRoot\System32\shell32.dll,238"
-$s.Description = 'Download and verify the latest portable Firefox'
-$s.Save()
-Write-Output ('created: ' + $lnk)
-PSEOF
-    sed -i "s|__FF_UPDATE__|$ROOT/bin/update-firefox.sh|" "$ps"
-    GACC_FORCE_LNK=0 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(wslpath -w "$ps")" 2>&1 | tr -d '\r' | sed 's/^/    /'
-    rm -f "$ps"
-  else
-    warn "没有 powershell.exe，跳过 Windows 桌面图标"
+    die "缺少 $ROOT/bin/update-gacc.sh，无法生成统一升级快捷方式"
   fi
 }
 

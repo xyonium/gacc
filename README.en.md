@@ -172,6 +172,48 @@ Optional `xclip` is offered interactively at the end of the deploy (answering `y
 | `./bin/gacc list` | list accounts |
 | `./bin/gen-fonts.sh <N> --show` | regenerate the font subset and print visible families |
 | `./bin/install-shortcuts.sh --accounts "1 2 3" --with-fonts` | Start-Menu + desktop shortcuts |
+| `./bin/update-gacc.sh --check` | compare Firefox, Antigravity GUI and agy CLI against latest |
+| `./bin/update-gacc.sh --auto` | one-click upgrade of all three (closes running apps first) |
+
+### Upgrade everything from one entry
+
+gacc ships three self-managed runtimes that apt/snap do not track. One script and one
+desktop icon ("Update gacc") update all of them:
+
+```bash
+./bin/update-gacc.sh --check          # current vs latest for all three (read-only)
+./bin/update-gacc.sh --dry-run        # download + verify + extract + check version, no swap
+./bin/update-gacc.sh --auto           # upgrade all: stop Firefox / Antigravity slots first
+./bin/update-gacc.sh --only gui,agy   # pick components (ff / gui / agy)
+./bin/update-gacc.sh --rollback       # revert components that have a .prev
+./bin/update-gacc.sh --proxy socks5h://127.0.0.1:21001
+./bin/update-gacc.sh --make-shortcut  # create the "Update gacc" desktop icon
+```
+
+| Component | Location | Latest source | Verification | Rollback point |
+|---|---|---|---|---|
+| Portable Firefox | `firefox/` | Mozilla `firefox_versions.json` | official `SHA256SUMS` | `firefox.prev/` |
+| Antigravity GUI | `~/opt/antigravity/Antigravity-x64` | tarball parsed from the download page | GCS metadata size + CRC32C | `Antigravity-x64.prev/` |
+| agy CLI | `~/.local/bin/agy` | official auto-updater manifest | SHA512 from the manifest | `~/.local/bin/agy.prev` |
+
+The Firefox part delegates to `./bin/update-firefox.sh` (still available on its own;
+its `--make-shortcut` now forwards to `update-gacc.sh` and replaces the old
+`Update Firefox.lnk` / `update-firefox.desktop` with the single unified entry).
+
+`--auto` stops every browser (tabs restore on next launch) and every Antigravity slot,
+then picks a listening relay as the download proxy. The GUI tarball has no official
+checksum file, so the script verifies GCS object metadata (size + CRC32C); the CLI uses
+the SHA512 published in its update manifest. The GUI's root-owned setuid `chrome-sandbox`
+is carried over from the previous install (the tarball ships it non-setuid), so no sudo
+is normally needed; if the helper binary changed, the script prints the exact
+`sudo chown root:root ... && sudo chmod 4755 ...` command.
+
+**agy write bug and self-update:** agy 1.5.26 fixed failed transcript-log writes on a full
+disk that left truncated JSON fragments; 1.5.31 reduced disk write amplification; 1.5.32 is
+current. Every slot shares one `agy` binary, so `agy-acc` now defaults
+`AGY_CLI_DISABLE_AUTO_UPDATE=true` for slot runs (`agy` only honors the literal `true`;
+`1`/`TRUE` were measured not to work). To re-enable agy's own updater, set
+`AGY_CLI_DISABLE_AUTO_UPDATE=false`.
 
 ## Font subset
 

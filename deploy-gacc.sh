@@ -445,7 +445,7 @@ fi
 
 # 其余脚本也要一起装过去，否则 --fonts / 快捷方式 / Antigravity 槽位都用不了
 for f in gen-fonts.sh install-shortcuts.sh agsw install-antigravity.sh agy-acc \
-         assign-proxies.sh socks-relay.py update-firefox.sh; do
+         assign-proxies.sh socks-relay.py update-firefox.sh update-gacc.sh; do
   if [[ -f "$SCRIPT_DIR/bin/$f" ]]; then
     if [[ "$SCRIPT_DIR/bin/$f" -ef "$DIR/bin/$f" ]]; then
       chmod +x "$DIR/bin/$f"
