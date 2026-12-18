@@ -458,8 +458,8 @@ for f in gen-fonts.sh install-shortcuts.sh agsw install-antigravity.sh agy-acc \
   fi
 done
 
-# agy 的 MCP 样例：agy-acc mcp init 从这里复制，缺了就只能手工造模板
-for f in agy-mcp.example.json agy-mcp.env.example; do
+# 共享配置与样例：agy MCP 模板样例，以及 Firefox / agy-acc 共用的直连域名清单
+for f in agy-mcp.example.json agy-mcp.env.example no-proxy.txt; do
   if [[ -f "$SCRIPT_DIR/etc/$f" ]]; then
     if [[ "$SCRIPT_DIR/etc/$f" -ef "$DIR/etc/$f" ]]; then
       ok "etc/$f（就地部署，未复制）"

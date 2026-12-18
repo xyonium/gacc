@@ -1,0 +1,10 @@
+# 不走代理的共享域名/IP（gacc 全局，本文件提交在仓库里，git pull 可同步到其他机器）
+# 一行一个；# 后为注释；不要写逗号（脚本内部用逗号拼接）。
+# 写法：裸域和 .子域 都写上，才能同时覆盖 apex 和子域（如 codebuddy.ai 与 www.codebuddy.ai）
+# 生效范围：
+#   · Firefox 每个带代理的 profile：写入 network.proxy.no_proxies_on
+#   · agy-acc 启动的 agy CLI：追加到槽位环境的 NO_PROXY/no_proxy
+# 注意：被这里列出的域名会从本机直连，不再走账户代理出口。
+# 私有/内网域名不要写这里（会进公开仓库），放 etc/agy-acc.env 的 AGY_NO_PROXY_EXTRA。
+codebuddy.ai
+.codebuddy.ai

@@ -342,14 +342,33 @@ kill_relay() {  # $1=acc
   rm -f "$pidf" "$rt/relay.port" "$rt/relay.spec"
 }
 
+# 不走代理的共享域名：etc/no-proxy.txt（仓库内，git pull 同步；GACC_NO_PROXY_FILE 可覆盖路径）
+# 每行一个，支持 # 注释；只接受域名/IP/CIDR 常用字符，避免把引号/换行注入 user.js。
+no_proxy_list() {
+  local f="${GACC_NO_PROXY_FILE:-$ROOT/etc/no-proxy.txt}" line out=""
+  [[ -f "$f" ]] || { printf ''; return 0; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line//[[:space:]]/}"
+    [[ -n "$line" ]] || continue
+    if [[ "$line" =~ ^[A-Za-z0-9._:/*-]+$ ]]; then
+      out+="${out:+,}$line"
+    else
+      echo "! $f: 忽略非法 no-proxy 条目：$line" >&2
+    fi
+  done < "$f"
+  printf '%s' "$out"
+}
+
 render_proxy_block() {  # $1=account
-  local acc="$1" p spec scheme host port
+  local acc="$1" p spec scheme host port bypass
   p="$(proxyfile_of "$acc")"
   spec="$(cat "$p" 2>/dev/null || echo direct)"
   if [[ "$spec" == "direct" || -z "$spec" ]]; then
     printf 'user_pref("network.proxy.type", 0);   // 直连\n'
     return
   fi
+  bypass="$(no_proxy_list)"
   scheme="${spec%%://*}"; local rest="${spec#*://}"
   local creds="" hostport="$rest"
   if [[ "$rest" == *@* ]]; then creds="${rest%@*}"; hostport="${rest##*@}"; fi
@@ -383,7 +402,7 @@ user_pref("network.proxy.socks_port", $port);
 user_pref("network.proxy.socks_version", 5);
 user_pref("network.proxy.socks_remote_dns", true);   // DNS 走代理，防泄漏
 ${auth_blk}user_pref("network.proxy.share_proxy_settings", true);
-user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.no_proxies_on", "$bypass");
 EOF
       ;;
     socks4)
@@ -394,7 +413,7 @@ user_pref("network.proxy.socks_port", $port);
 user_pref("network.proxy.socks_version", 4);
 user_pref("network.proxy.socks_remote_dns", false);
 user_pref("network.proxy.share_proxy_settings", true);
-user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.no_proxies_on", "$bypass");
 EOF
       ;;
     http|https)
@@ -405,7 +424,7 @@ user_pref("network.proxy.http_port", $port);
 user_pref("network.proxy.ssl", "$host");
 user_pref("network.proxy.ssl_port", $port);
 user_pref("network.proxy.share_proxy_settings", true);
-user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.no_proxies_on", "$bypass");
 user_pref("network.proxy.socks_remote_dns", true);
 EOF
       ;;

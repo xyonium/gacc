@@ -145,6 +145,14 @@ proxy carries credentials gacc starts a loopback relay and points the browser at
 `--check` probes each proxy three times and warns when a
 single proxy returns **different** exit IPs — the exact pattern that makes Google flag an account.
 
+**Per-domain proxy bypass:** list hosts in `etc/no-proxy.txt` (one per line; tracked in the repo,
+so a `git pull` syncs it to other machines; add both the bare domain and `.subdomain` to cover the
+apex and subdomains). It feeds Firefox's `network.proxy.no_proxies_on` for every proxied profile
+(takes effect on next launch) and the `NO_PROXY` / `no_proxy` environment of `agy-acc` slots.
+Listed hosts connect directly from this machine instead of through the account's proxy egress.
+Keep private/internal domains out of this public file — put them in `etc/agy-acc.env`
+(`AGY_NO_PROXY_EXTRA`) instead.
+
 ### Privileges
 
 `deploy-gacc.sh` needs **no root**: Firefox comes from Mozilla's portable tarball, and missing

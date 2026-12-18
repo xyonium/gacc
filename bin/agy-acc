@@ -72,10 +72,26 @@ SCHEME="${GACC_PROXY_SCHEME:-socks5}"
 #   - 域名解析到私有 IP 不会因为网段规则而绕过代理，所以两类都要给
 NO_PROXY_DEFAULT="127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10,.local,.internal,.lan,.svc"
 NO_PROXY_EXTRA="${AGY_NO_PROXY_EXTRA:-}"      # 追加项，逗号分隔（公司域写这里，不进公开仓库）
+# 共享直连名单：etc/no-proxy.txt 在仓库里，git pull 即可同步给其他人
+NO_PROXY_SHARED_FILE="${GACC_NO_PROXY_FILE:-$ROOT/etc/no-proxy.txt}"
+NO_PROXY_SHARED=""
+if [[ -f "$NO_PROXY_SHARED_FILE" ]]; then
+  while IFS= read -r _np_line || [[ -n "$_np_line" ]]; do
+    _np_line="${_np_line%%#*}"
+    _np_line="${_np_line//[[:space:]]/}"
+    [[ -n "$_np_line" ]] || continue
+    if [[ "$_np_line" =~ ^[A-Za-z0-9._:/*-]+$ ]]; then
+      NO_PROXY_SHARED+="${NO_PROXY_SHARED:+,}$_np_line"
+    else
+      echo "! $NO_PROXY_SHARED_FILE: 忽略非法 no-proxy 条目：$_np_line" >&2
+    fi
+  done < "$NO_PROXY_SHARED_FILE"
+fi
 NO_PROXY_VALUE="${AGY_NO_PROXY:-$NO_PROXY_DEFAULT}"
 # 显式 AGY_NO_PROXY = 整体替换，不再追加 EXTRA（文档如此，否则「替换」是假的）
-if [[ -z "${AGY_NO_PROXY:-}" && -n "$NO_PROXY_EXTRA" ]]; then
-  NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_EXTRA"
+if [[ -z "${AGY_NO_PROXY:-}" ]]; then
+  [[ -n "$NO_PROXY_SHARED" ]] && NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_SHARED"
+  [[ -n "$NO_PROXY_EXTRA" ]] && NO_PROXY_VALUE="$NO_PROXY_VALUE,$NO_PROXY_EXTRA"
 fi
 GACC_ACC=""
 MODE=run

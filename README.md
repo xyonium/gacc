@@ -275,6 +275,15 @@ GUI 的 `chrome-sandbox` 需要 `root:root 4755`，升级时会把旧目录里�
 
 一行 `profiles/accNN/proxy.conf`。`--proxy` 写文件后下次启动生效（每次启动重新渲染 `user.js`）。
 
+**有些域名不走代理**：写在 `etc/no-proxy.txt`（一行一个，仓库内文件，`git pull` 会同步给
+其他人；裸域和 `.子域` 都写才能覆盖 apex + 子域）。它同时作用于：
+
+- Firefox 每个带代理 profile 的 `network.proxy.no_proxies_on`（下次启动生效）；
+- `agy-acc` 槽位环境的 `NO_PROXY` / `no_proxy`（见 [`docs/antigravity.md`](docs/antigravity.md)）。
+
+注意：列在这里的域名会从本机直连，不再走该账户的代理出口，多个账户会共享这个本地出口。
+私有/内网域名不要写进这个公开文件，仍然放 `etc/agy-acc.env` 的 `AGY_NO_PROXY_EXTRA`。
+
 > **WSL2 注意**：WSL 里的 `127.0.0.1` 不是 Windows 的 `127.0.0.1`。Windows 上的代理要么监听
 > `0.0.0.0` 后用网关 IP（`ip route | awk '/default/{print $3}'`），要么在 `.wslconfig` 里开
 > `networkingMode=mirrored`。

@@ -290,6 +290,7 @@ cp etc/agy-mcp.env.example etc/agy-mcp.env # 填真实地址与 token，然后 c
 | `etc/agy-mcp.json` | 本机启用后的模板（`mcp init` 复制来的；要加 server 改这个） | ❌ gitignore |
 | `etc/agy-mcp.env` | 上面 `${VAR}` 的取值（地址、token） | ❌ gitignore |
 | `etc/agy-acc.env` | 本地私有变量，如 `AGY_NO_PROXY_EXTRA=.example.com` | ❌ gitignore |
+| `etc/no-proxy.txt` | 共享直连域名（Firefox 与 agy-acc 共用，一行一个） | ✅ |
 | `<槽位>/home/.gemini/config/mcp_config.json` | 生成物，每次 run/login/shell 前按模板覆盖 | — |
 
 ```bash
@@ -324,17 +325,29 @@ cp etc/agy-mcp.env.example etc/agy-mcp.env # 填真实地址与 token，然后 c
 - `socks5h` 不认，只认 `socks5`（DNS 在本地解析）；
 - `NO_PROXY` 在 **DNS 解析之前**按 URL 里的 host 字面量匹配：域名/后缀匹配主机名，网段只匹配
   直接写 IP 的 URL，域名解析到 10.x **不会**因此绕过代理；
-- 前导点 `.example.com` 只匹配子域，不匹配裸域。
+- 前导点 `.example.com` 只匹配子域，不匹配裸域（所以裸域和 `.子域` 要一起写）。
 
-所以默认值同时给了 loopback、私有网段和内部后缀，公司域放在 `etc/agy-acc.env`：
+公共域名（例如 `codebuddy.ai`）放在仓库内的 `etc/no-proxy.txt`，`git pull` 即可同步给其他人；
+同一个文件也会写进 Firefox 每个带代理 profile 的 `network.proxy.no_proxies_on`
+（下次启动生效），所以浏览器和 agy CLI 的直连名单只有一份。
+
+```bash
+# etc/no-proxy.txt（提交在仓库里）
+codebuddy.ai
+.codebuddy.ai
+```
+
+默认值同时给了 loopback、私有网段和内部后缀；私有/内网域名不要写进公开的 `etc/no-proxy.txt`，
+放在 `etc/agy-acc.env`：
 
 ```bash
 # etc/agy-acc.env（gitignore）
 AGY_NO_PROXY_EXTRA=.example.com
 ```
 
-用 `AGY_NO_PROXY` 整体替换，`AGY_NO_PROXY_EXTRA` 追加。实测结果：`*.example.com` 直连、
-`api.ipify.org` 与 Google 端点仍走 relay 出口。
+`AGY_NO_PROXY` 整体替换默认值（包括 `etc/no-proxy.txt`）；`AGY_NO_PROXY_EXTRA` 追加。
+实测结果：`*.example.com` 直连、`api.ipify.org` 与 Google 端点仍走 relay 出口。
+注意：`etc/no-proxy.txt` 里的域名会从本机直连，不再走账户的 relay 出口。
 
 ### 中继不在 = 槽位没网（2026-12-07 实测）
 
